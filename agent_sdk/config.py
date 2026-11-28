@@ -207,6 +207,24 @@ class BaseAgentSettings(BaseSettings):
     oauth_one_time_consent: bool = Field(
         default=False, alias="AGENT_SDK_OAUTH_ONE_TIME_CONSENT"
     )
+    # Applies with or without IdP (GH-282, GH-283). Claude.ai refreshes up to
+    # 5 minutes before expiry, so the floor is 600 s. A longer access TTL
+    # lengthens revocation lag: revoke drops access tokens only in the
+    # current process, so other workers honour them for up to the TTL. Keep
+    # the 3600 default for Claude.ai connectors.
+    oauth_access_ttl_seconds: int = Field(
+        default=3600,
+        ge=600,
+        le=86400,
+        alias="AGENT_SDK_OAUTH_ACCESS_TTL_SECONDS",
+        description=(
+            "OAuth access token lifetime in seconds (600-86400). A longer value "
+            "lengthens revocation lag on other workers; keep 3600 for Claude.ai."
+        ),
+    )
+    oauth_refresh_reuse_window_seconds: int = Field(
+        default=30, ge=0, le=300, alias="AGENT_SDK_OAUTH_REFRESH_REUSE_WINDOW_SECONDS"
+    )
     # ── IdP sign-in at /oauth/authorize (GH-152, ADR-003). Off by default. ──
     # The client secret is NOT a setting: it lives in the credential store
     # under __oauth_idp__/client_secret (SI-4, SI-6).

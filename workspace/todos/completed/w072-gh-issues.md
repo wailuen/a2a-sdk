@@ -1,0 +1,85 @@
+# w072 — GitHub issues 280–284
+
+Sourced from open issues on wailuen/a2a-sdk (deferred-labelled #186 skipped). Five items in four groups. G1 runs GH-281 (content wire shape) and GH-282 (refresh reuse window) in parallel; they touch different files. GH-283, GH-284 and GH-280 all edit `agent_sdk/auth/oauth_tokens.py`, `agent_sdk/config.py`, `agent_sdk/app.py`, `DESIGN.md` §5.5 or `docs/security.md`, so they run one after another after GH-282 (G2 → G3 → G4).
+Target: 0.28.0 (minor: new OAuth settings, a changed default security behaviour on refresh reuse, and a changed A2A DataPart shape for content types that override `wire()`).
+
+Rulings (recorded before this wave; where an AC differs, the ruling wins):
+- GH-280: https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065
+- GH-281: https://github.com/wailuen/a2a-sdk/issues/281#issuecomment-7232996844
+- GH-282: https://github.com/wailuen/a2a-sdk/issues/282#issuecomment-7232997319
+- GH-283, GH-284: no ruling needed (actionable as filed).
+
+Each item adds its own entry to `CHANGELOG.md` under a single `## [Unreleased]` heading (create it once if absent, LRN-494), naming every changed `agent_sdk/` or `harness/` file by full repo path (LRN-491). Tests run against `build_app()` over the ASGI transport where a route is involved (LRN-496). A test that guards a behaviour must fail when that behaviour is removed (LRN-560). No token value, token hash or credential appears in any log line, stored tombstone field or error text added by this wave (SI-2).
+
+---
+
+## G1 — content wire shape and refresh reuse window (parallel)
+
+- [x] `GH-281` sdk/loop: a content type's wire() override never reaches the model loop or the A2A DataPart ‖ group:G1
+  - Modifies: `agent_sdk/routes/mcp.py` (structuredContent coercion + non-object isError, added in phase redteam), `agent_sdk/a2ui/translator.py` (updateDataModel coercion, added in phase redteam), `agent_sdk/agent/runner.py` (`build_artifact` non-A2UI ContentModel branch ~535; text fallback ~447 inherits it), `agent_sdk/agent/loop.py` (`fold_result_content` ~304), `agent_sdk/routes/ag_ui.py` (TOOL_CALL_RESULT content for a ContentModel result ~387), `agent_sdk/models/content_types.py` (ContentModel / `_Wire.wire` docstrings only, ~480, ~526), `DESIGN.md` (§4.3/§5.1 wire() surface list, ~218), a new `tests/test_gh281_wire_override.py`, `CHANGELOG.md`
+  - Reads: `agent_sdk/routes/mcp.py` (~1103, structuredContent from wire()), `agent_sdk/routes/ag_ui.py` (~445-450, AGENT_ARTIFACT frame + MarketBriefing exception), `agent_sdk/a2ui/translator.py` (~204), `tests/test_a2ui_group_d.py` (~75, domain cards overriding wire()), `tests/test_gh177_document_contract_keys.py`, `workspace/learning/LRN-374-wire-return-type-transport-split.md`, `workspace/learning/LRN-377-wire-override-breaks-frame.md`, `workspace/todos/completed/w050-gh-issues.md` (~112, RT-001 r8 transcript-fold ruling)
+  - Depends: (none)
+  - Severity: medium
+  - Root cause: only MCP structuredContent, the AG-UI AGENT_ARTIFACT frame and the A2UI translator are built from `wire()`. The A2A DataPart (and the text fallback built from it), the AG-UI TOOL_CALL_RESULT content and the model-loop fold use `model_dump()`, so a subclass `wire()` override (e.g. fpa money rounding + `metadata.caveats`) is silently skipped there. This breaks DESIGN.md:218 ("model_dump() of any content model is never placed on the wire directly").
+  - AC (A2A): with A2UI inactive, the A2A DataPart for a ContentModel is `payload.wire()`; MarketBriefing keeps its field-dict DataPart (isinstance guard, same as ag_ui.py:446-448, LRN-377). If `wire()` does not return a dict for a non-exempt type, the task fails with a ValueError mapped to -32006, never a non-object DataPart. The output-mode text fallback (~447) equals `dumps_strict(payload.wire())`. The ContentModel TextPart still uses `to_plain_text()`.
+  - AC (AG-UI): TOOL_CALL_RESULT content for a ContentModel result is the JSON of `wire()` (MarketBriefing exception kept), matching the AGENT_ARTIFACT frame for the same artifact.
+  - AC (loop, ruling option a): `fold_result_content` uses `result.wire()` only when `type(result).wire is not _Wire.wire` (the class overrides it) and the result is a dict; otherwise it keeps `model_dump(context={TRANSCRIPT_DUMP_CONTEXT: True})`. The RESOLVED_MARKER_KEY strip and non-dict wrapping apply on both paths. `tests/test_gh177_document_contract_keys.py::test_transcript_fold_keeps_last_modified_and_web_url` still passes unchanged.
+  - Tests: (1) a domain ContentModel whose `wire()` differs from `model_dump()` (rounded value + caveat): A2A DataPart.data == `card.wire()`, TextPart == `card.to_plain_text()`; (2) same card with output modes excluding application/json: text fallback == `dumps_strict(card.wire())`; (3) MarketBriefing with A2UI inactive: A2A DataPart.data is still a dict and equals the AG-UI AGENT_ARTIFACT data; (4) a Profile type (DocumentList with web_url set) DataPart has no web_url/last_modified and equals MCP structuredContent for the same artifact; (5) loop fold of the overriding card == `{'json': card.wire()}` with any `__resolved__` key stripped; (6) a cross-surface parity test: one overriding card over MCP structuredContent, AG-UI AGENT_ARTIFACT, AG-UI TOOL_CALL_RESULT, A2A DataPart and A2UI updateDataModel value all equal `card.wire()`; (7) a `wire()` returning a non-dict on a non-exempt type fails the A2A task with -32006.
+  - AC (docs): DESIGN.md lists every surface built from `wire()` and names the model-loop fold rule (wire() only when overridden) with the GH-281 ruling URL. ContentModel docstring says the same. CHANGELOG marks the A2A DataPart / TOOL_CALL_RESULT shape change for overriding cards as **Changed** with the ruling URL.
+  - GH: https://github.com/wailuen/a2a-sdk/issues/281
+
+- [x] `GH-282` protocol/oauth: refresh rotation has no grace window; a concurrent refresh revokes the family ‖ group:G1
+  - Modifies: `agent_sdk/auth/oauth_tokens.py` (`OAuthTokenStore.__init__`, `rotate_refresh` ~429-488, `revoke_family` ~490-499, module docstring ~18-21), `agent_sdk/config.py` (next to `oauth_idp_*` ~224-226), `agent_sdk/app.py` (`build_app` OAuthTokenStore wiring ~705-712), `docs/security.md` (~33-34), `DESIGN.md` (§5.5 ~430), a new `tests/test_gh282_refresh_reuse_window.py`, `CHANGELOG.md`
+  - Reads: `agent_sdk/routes/oauth.py` (refresh_token grant ~1148-1156), `agent_sdk/__main__.py` (~556, provision-org-oauth-client keeps the default), `workspace/todos/deferred/w065-protocol-medium.md` (~67, client_id check order), `DESIGN.md` (~73, single-replica rule)
+  - Depends: (none)
+  - Severity: high
+  - Root cause: `rotate_refresh` treats any second presentation of a rotated refresh token as theft and calls `revoke_family`, which also kills the pair just returned to the first request. claude.ai fires parallel `/mcp` requests; on access-token expiry each can start its own refresh grant with the same token, so the race signs the user out.
+  - AC (setting): `oauth_refresh_reuse_window_seconds: int = Field(default=30, ge=0, le=300, alias='AGENT_SDK_OAUTH_REFRESH_REUSE_WINDOW_SECONDS')`. `OAuthTokenStore.__init__` takes `refresh_reuse_window_seconds` (default 30); `build_app` passes the setting. 0 keeps today's revoke-on-reuse exactly.
+  - AC (client check order): the client_id equality check runs right after the record loads, before the rotated/expired/no-user branches. A different client_id presenting a rotated token gets `None` and the family is NOT revoked.
+  - AC (grace, sibling design per ruling): in the rotated branch, if same client_id AND `now - rotated_at <= window` AND the family is unexpired AND the user requirement is met AND the tombstone's `grace_count < 3`, mint a fresh sibling pair in the same family (same scope, audience, label, user, family_expires_at), increment `grace_count` on the tombstone, and return it. Tokens stay hash-only at rest; the first pair is never replayed or stored readable. Otherwise revoke the family as today.
+  - AC (sibling cleanup): each new refresh row records its parent hash; when any sibling from a parent is rotated, the unused sibling rows from that parent are deleted (their access tokens stop verifying).
+  - Tests: (1) window=0: second presentation returns None and both the first response's access and refresh tokens are dead (pins today's behaviour); (2) window=30, two presentations inside the window return two valid pairs, family not revoked, both access tokens verify; (3) after the window (monkeypatch `_now`) the repeat revokes the family; (4) different client_id inside the window: None, no sibling, family intact; (5) a 4th presentation inside the window (past cap 3) revokes the family; (6) family past family_expires_at inside the window: None; (7) require_user with a userless record inside the window: refused; (8) rotating one sibling deletes the unused siblings from the same parent; (9) route test via `build_app()` over ASGI: two concurrent `POST /oauth/token` refresh grants with the same token both return 200 and both access tokens pass `/mcp` auth; (10) no token value or hash in any caplog record or raw tombstone field; (11) settings below 0 or above 300 fail validation; (12) 30-day session test (developer goal, 2026-11-28: an MCP connector stays signed in for the full `AGENT_SDK_OAUTH_IDP_SESSION_HOURS=720` without a manual re-sign-in): with IdP on and default settings, simulate 30 days of hourly access expiry where each expiry triggers 3 refresh grants with the same token within 2 s (monkeypatch `_now`); at least one live pair exists after every round until `family_expires_at`, the family is never revoked, and the first refresh after `family_expires_at` is refused.
+  - AC (docs): `docs/security.md`, the module docstring and DESIGN.md §5.5 describe the reuse window, sibling semantics, the cap of 3, the client check order and window=0, citing the GH-282 ruling URL. CHANGELOG lists the default-behaviour change under **Changed** (security) with the ruling URL.
+  - GH: https://github.com/wailuen/a2a-sdk/issues/282
+  - SI: SI-2  # no token value, hash or family_id in plaintext in logs or errors
+
+## G2 — access token lifetime setting (after GH-282)
+
+- [x] `GH-283` protocol/oauth: access token lifetime is hardcoded at 1 hour; add a setting ‖ group:G2
+  - Modifies: `agent_sdk/auth/oauth_tokens.py` (`OAuthTokenStore.__init__`, `mint_token_pair` ~375-380; `ACCESS_TTL_SECONDS` ~59 stays as the default), `agent_sdk/config.py`, `agent_sdk/app.py` (`build_app` ~705-712), `DESIGN.md` (~438 "max 1 h" revocation lag), `docs/security.md` (settings text), a new `tests/test_gh283_access_ttl.py`, `CHANGELOG.md`
+  - Reads: `tests/test_gh152_idp_off_regression.py` (~100, golden expires_in 3600), `tests/test_gh152_session_cap*.py`, `agent_sdk/__main__.py` (~556)
+  - Depends: GH-282
+  - Severity: medium
+  - Root cause: `ACCESS_TTL_SECONDS = 60*60` is a module constant read only in `mint_token_pair` (the issue's `mint_pair`); no setting exists and `build_app` passes nothing.
+  - AC: `oauth_access_ttl_seconds: int = Field(default=3600, ge=600, le=86400, alias='AGENT_SDK_OAUTH_ACCESS_TTL_SECONDS')` (floor raised from 60 per ruling https://github.com/wailuen/a2a-sdk/issues/283 , Claude.ai refreshes up to 5 min before expiry). `OAuthTokenStore.__init__` takes `access_ttl_seconds` (default `ACCESS_TTL_SECONDS`); `mint_token_pair` uses it and keeps the family_expires_at clamp. `build_app` passes it whether IdP sign-in is on or off. Sibling pairs minted by GH-282's grace path use the same TTL. `expires_in` is never 0: if less than 1 s of the family remains, refuse to mint (refresh returns None / invalid_grant).
+  - Tests: (1) default: token response `expires_in == 3600` and the golden body in `test_gh152_idp_off_regression` still passes byte for byte; (2) `AGENT_SDK_OAUTH_ACCESS_TTL_SECONDS=600` via `build_app()` over ASGI gives `expires_in` 600 on both authorization_code and refresh_token grants, and `verify()` rejects the token after 600 s (monkeypatch `_now`); (3) IdP on with the family cap closer than the TTL: `expires_in` is clamped to the time left; (4) values below 600 or above 86400 fail settings validation; (5) under 1 s of family left: refused, never `expires_in: 0`.
+  - AC (docs): DESIGN.md:438 names the setting instead of "max 1 h"; `docs/security.md` lists it; CHANGELOG **Added** entry.
+  - GH: https://github.com/wailuen/a2a-sdk/issues/283
+
+## G3 — refresh refusal reasons (after GH-283)
+
+- [x] `GH-284` protocol/oauth: refused refresh grants log no reason ‖ group:G3
+  - Modifies: `agent_sdk/auth/oauth_tokens.py` (`rotate_refresh`), `agent_sdk/routes/oauth.py` (refresh grant ~1148-1156, only if needed to keep one log line per refusal), a new `tests/test_gh284_refresh_refusal_reasons.py`, `CHANGELOG.md`
+  - Reads: `agent_sdk/routes/oauth.py` (~1145, ~1155, existing `client_id=%s...` with `client_id[:8]` log style), `tests/test_gh152_idp_no_secret_leak.py`, `workspace/todos/deferred/w042-phase-medium-low.md` (~200, family_cap branch unreachable note)
+  - Depends: GH-283
+  - Severity: medium
+  - Root cause: `rotate_refresh` returns None from six branches; only reuse and no-user log a free-text warning (without client_id), and the route maps every None to one silent `invalid_grant`.
+  - AC: every refusal logs exactly one structured line `oauth refresh refused reason=<code> revoked=yes|no client_id=<safe_error_text(client_id, max_len=8)>...` (format unified in w072 redteam RT-002; client_id sanitised with safe_error_text, which also strips U+2028/U+2029, phase RT-006) at warning, with code one of the shipped list, `REFRESH_REFUSED_REASONS | REFRESH_REVOKED_REASONS` in `agent_sdk/auth/oauth_tokens.py`. The two existing free-text warnings are replaced, not duplicated. A successful grace-window grant (GH-282) logs one info line `oauth refresh reuse in grace window client_id=<prefix>...`. A refresh row whose expiry was clamped to `family_expires_at` and has passed it reports `family_cap`, not `expired`. The public `rotate_refresh` contract (pair or None) is unchanged for callers; the client-facing response body stays `invalid_grant` / "token is invalid, expired, or rotated" and never carries the reason.
+  - Tests (caplog, one per reason, each asserts exactly one matching record with the right code and an 8-char client_id prefix): one per code in `REFRESH_REFUSED_REASONS | REFRESH_REVOKED_REASONS` (monkeypatch `_now` for time; reuse covered with window=0 and after the window), and reuse_in_grace (info). Plus: across every reason no record contains the refresh token, its sha256, or the newly minted tokens; and a route test via `build_app()` over ASGI showing a refused refresh produces the reason line with a response body unchanged from today.
+  - AC (docs): CHANGELOG **Added** entry listing the reason codes; `docs/security.md` lists them for operators.
+  - GH: https://github.com/wailuen/a2a-sdk/issues/284
+  - SI: SI-2  # no token values or hashes in logs
+
+## G4 — record the audience ruling (after GH-284)
+
+- [x] `GH-280` protocol/oauth: token audience is checked against the whole two-value set ‖ group:G4
+  - Modifies: `DESIGN.md` (§5.5 ~395-403), `agent_sdk/auth/oauth_tokens.py` (docstring ~26-31 and `verify` docstring only, no logic change), `agent_sdk/routes/oauth.py` (PRM comments ~184-199 only), `workspace/adr/a003-oauth-idp-sign-in.md` (D2: add a "Reaffirmed 2026-11-28, GH-280" line), a new `tests/test_gh280_audience_cross_surface.py`, `CHANGELOG.md`
+  - Reads: `agent_sdk/auth/middleware.py` (~100-149), `agent_sdk/routes/oauth.py` (~613-617 default resource), `workspace/todos/deferred/w065-protocol-medium.md` (~65), `w066` (~41), `w067` (~100-103, ~150-153), `w068` (~105-108)
+  - Depends: GH-282  # relaxed 2026-11-28: docstring/comment-only edits in regions GH-283/284 don't touch, so it runs alongside G2
+  - Severity: low
+  - Root cause: not a bug. ADR-003 D2 / GH-152 ruling makes the two PRM resources interchangeable audiences on every surface; the kind-based surface assertion is the privilege boundary. Repeated audits re-raise it because it is not stated plainly next to the code.
+  - AC: DESIGN.md §5.5, the oauth_tokens.py docstrings and the PRM comments state that both resources (bare origin and `{PUBLIC_URL}/mcp`) are accepted on `/mcp`, `/v1/*` and `/ag-ui/*`, that the per-surface PRM split is for discovery only, and cite ADR-003 D2 and the GH-280 ruling URL. `verify()` logic is unchanged.
+  - Tests: (1) a token minted with `resource={PUBLIC_URL}/mcp` returns 200 on an A2A `/v1` call and on `/ag-ui/run`; (2) a bare-origin token returns 200 on `/mcp`; (3) a token whose audience is outside the two-value set returns 401 on all three surfaces. All via `build_app()` over ASGI.
+  - AC (deferred items): the deferred audit entries in w065/w066/w067/w068 that raise per-surface audience binding get a one-line note "Covered by GH-280 ruling (keep set-wide)" so future audits stop re-raising them.
+  - AC (docs): CHANGELOG **Documentation** entry citing the ruling.
+  - GH: https://github.com/wailuen/a2a-sdk/issues/280

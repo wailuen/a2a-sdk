@@ -269,7 +269,7 @@ raising it reintroduces per-process isolation and is unsupported.
   different replicas. Run one replica when you serve `/mcp` or OAuth connectors.
 - **Revoking is slow across replicas for some items.** Revoked API keys and refresh
   tokens take effect at once on every replica. Only in-memory access tokens (at most
-  1 hour) and MCP sessions stay valid on the other replicas until they expire or restart.
+  `AGENT_SDK_OAUTH_ACCESS_TTL_SECONDS`, default 3600, 600 to 86400; keep 3600 for Claude.ai) and MCP sessions stay valid on the other replicas until they expire or restart.
 
 ## Behind a TLS gateway (GH-218)
 

@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Sequence
 
 from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
 
 from ..auth.context import ResumeEnvelope, bind_identity
 from ..a2ui.translator import A2uiCapabilities, translate
@@ -39,7 +40,7 @@ from ..models.a2a import (
     INTERRUPT_STATES,
     TextPart,
 )
-from ..models.content_types import A2UI_MIME_TYPE, ContentModel
+from ..models.content_types import A2UI_MIME_TYPE, ContentModel, MarketBriefing
 from ..models.errors import AgentError, ErrorCategory, WireError
 from ..tasks.store import TaskRecord, TaskStore
 from .deferred import DeferredEvent
@@ -444,7 +445,7 @@ def apply_output_modes(artifact: Artifact, modes: Sequence[str] | None) -> Artif
                 "no acceptable output mode",
                 a2a_code=-32005,
             )
-        texts = [p.data and dumps_strict(p.data) for p in artifact.parts if isinstance(p, DataPart)]
+        texts = [dumps_strict(p.data) if p.data is not None else None for p in artifact.parts if isinstance(p, DataPart)]
         text = "\n".join(t for t in texts if t)
         if not text:
             raise AgentError(
@@ -531,8 +532,21 @@ def build_artifact(
         else:
             # P6-02 / A2A §D3: always emit a DataPart for structured payloads,
             # even when A2UI is not active, so plain A2A clients can consume
-            # the model dump without screen-scraping the TextPart fallback.
-            dump = payload.model_dump(mode="json", by_alias=True, exclude_none=True)
+            # the payload without screen-scraping the TextPart fallback.
+            # GH-281 (ruling https://github.com/wailuen/a2a-sdk/issues/281#issuecomment-7232996844):
+            # the value is wire(), so a subclass override reaches this surface
+            # like every other one. MarketBriefing keeps its field dict
+            # (LRN-377, same guard as routes/ag_ui.py).
+            if isinstance(payload, MarketBriefing):
+                dump = payload.model_dump(mode="json", by_alias=True, exclude_none=True)
+            else:
+                # No fallback=: an unconvertible value raises, like loop.py;
+                # Decimal/datetime/UUID convert natively (AG-UI/MCP agree).
+                dump = to_jsonable_python(payload.wire())
+                if not isinstance(dump, dict):
+                    raise ValueError(
+                        f"wire() of {event.data_type!r} did not return an object"
+                    )
             parts.append(
                 DataPart(
                     data=dump,

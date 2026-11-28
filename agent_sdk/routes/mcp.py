@@ -119,6 +119,7 @@ from typing import Any, AsyncIterator
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ValidationError
+from pydantic_core import to_jsonable_python
 from starlette.background import BackgroundTask
 
 from ..auth.context import bind_identity, unbind_identity
@@ -1099,16 +1100,30 @@ def _finish_tool_result(entry: Any, name: str, artifact: Any) -> dict[str, Any]:
         entry.output_schema() is not None
         and isinstance(artifact, BaseModel)
     ):
-        result["structuredContent"] = (
-            {"markdown": artifact.to_markdown()}
-            if isinstance(artifact, MarketBriefing)
-            else _restore_required_nulls(
+        if isinstance(artifact, MarketBriefing):
+            dumped: Any = {"markdown": artifact.to_markdown()}
+        elif isinstance(artifact, ContentModel):
+            wired = artifact.wire()
+            try:
+                # Same coercion as the A2A DataPart and AG-UI frames (no
+                # fallback=): Decimal/datetime/UUID become strings.
+                dumped = to_jsonable_python(wired)
+            except Exception:
+                dumped = None
+            # MCP 2025-06-18: structuredContent is always a JSON object.
+            if not isinstance(dumped, dict):
+                logger.error("mcp tool output not serializable tool=%s", name)
+                return {
+                    "content": [{"type": "text", "text": "tool output not serializable"}],
+                    "isError": True,
+                }
+            dumped = _restore_required_nulls(artifact, dumped)
+        else:
+            dumped = _restore_required_nulls(
                 artifact,
-                artifact.wire()
-                if isinstance(artifact, ContentModel)
-                else artifact.model_dump(mode="json", by_alias=True, exclude_none=True),
+                artifact.model_dump(mode="json", by_alias=True, exclude_none=True),
             )
-        )
+        result["structuredContent"] = dumped
     # GH-173: a value that bypassed validation (model_construct, assignment
     # after construction, a domain list[float]) can still hold nan/inf here.
     # The strict writers would refuse it and the route would 500 or drop the

@@ -709,6 +709,8 @@ class Agent:
             canonical_resource=f"{base_url}/mcp",
             session_ttl_seconds=settings.oauth_idp_session_hours * 3600 if idp_on else None,
             require_user=idp_on,
+            refresh_reuse_window_seconds=settings.oauth_refresh_reuse_window_seconds,
+            access_ttl_seconds=settings.oauth_access_ttl_seconds,
         )
         auth = AuthRuntime(
             api_keys=api_keys,

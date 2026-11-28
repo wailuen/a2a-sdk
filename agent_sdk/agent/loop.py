@@ -49,7 +49,7 @@ from ..common.redact import frame_locations
 from ..common.redact import safe_line_text
 from ..common.redact import sanitize_text
 from ..common.text import cap_whole_entries
-from ..models.content_types import TRANSCRIPT_DUMP_CONTEXT
+from ..models.content_types import TRANSCRIPT_DUMP_CONTEXT, _Wire
 from ..models.errors import AgentError, SafeValueError
 from .deferred import DeferredEvent, DeferredResult
 from .events import (
@@ -301,12 +301,31 @@ def fold_result_content(result: Any) -> dict[str, Any]:
     drops the key rather than renaming it.
     """
     if isinstance(result, BaseModel):
-        dump = result.model_dump(
-            mode="json",
-            by_alias=True,
-            exclude_none=True,
-            context={TRANSCRIPT_DUMP_CONTEXT: True},
-        )
+        # GH-281 (ruling https://github.com/wailuen/a2a-sdk/issues/281#issuecomment-7232996844,
+        # option a): a class that overrides _Wire.wire() AND returns an object
+        # folds its wire(); every other model (including MarketBriefing, whose
+        # wire() is a string) keeps the transcript dump (w050 RT-001 r8).
+        # No ``fallback=``: a value to_jsonable_python cannot convert natively
+        # (it handles Decimal, datetime, UUID, models) raises and takes the
+        # transcript dump, so an arbitrary object's str() never reaches the
+        # model. The warning names the class only, never the exception text,
+        # which may carry tool data (SI-2).
+        dump = None
+        if isinstance(result, _Wire) and type(result).wire is not _Wire.wire:
+            try:
+                dump = to_jsonable_python(result.wire())
+            except Exception:
+                logger.warning(
+                    "wire() failed for %s; folding transcript dump", type(result).__name__
+                )
+                dump = None
+        if not isinstance(dump, dict):
+            dump = result.model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_none=True,
+                context={TRANSCRIPT_DUMP_CONTEXT: True},
+            )
         # RT-A-04: model_dump() is not guaranteed to return a dict — a
         # RootModel or a custom @model_serializer can legitimately dump to a
         # list or a scalar. Only a dict dump can carry a forged

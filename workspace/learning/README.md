@@ -576,3 +576,8 @@ Entries ordered by LRN number.
 | LRN-577 | Schema converter ignores unknown top-level keywords | [LRN-577](LRN-577-converter-toplevel-keywords-dropped.md) |
 | LRN-578 | Contextvar unbind tests must run inside the request context | [LRN-578](LRN-578-contextvar-unbind-test-copied-context.md) |
 | LRN-579 | Wave groups must share one Unreleased changelog heading | [LRN-579](LRN-579-changelog-duplicate-unreleased.md) |
+| LRN-580 | Fold rule keyed on wire() override must also check wire() return type | [LRN-580](LRN-580-fold-wire-override-ignores-return-type.md) |
+| LRN-581 | Event-tied cleanup skipped by a time check leaves unbounded refresh tokens | [LRN-581](LRN-581-event-cleanup-skipped-by-time-check.md) |
+| LRN-582 | Request field logged before validation needs safe_error_text, not truncation | [LRN-582](LRN-582-request-field-logged-before-validation.md) |
+| LRN-583 | Coerce-on-every-surface rule missed the A2UI translator | [LRN-583](LRN-583-value-rule-missed-a2ui-translator.md) |
+| LRN-584 | Fix-round security trade-off beyond the ruling needs a recorded issue comment | [LRN-584](LRN-584-fix-round-tradeoff-needs-issue-signoff.md) |

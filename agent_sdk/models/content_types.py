@@ -478,6 +478,8 @@ class _Wire(BaseModel):
         return True
 
     def wire(self) -> dict[str, Any]:
+        # GH-281: an override of this method is honoured by every surface;
+        # the model-loop fold calls it only when a class overrides it.
         return self.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
@@ -530,11 +532,20 @@ class ContentModel(_Wire, abc.ABC):
     ``TextPart`` (``agent/runner.py::build_artifact``) and the MCP
     ``tools/call`` text block (``routes/mcp.py::_tool_text``), its only two
     consumers. RT-005 (debug round 5): NOT tool-result folding, which this
-    line used to claim — ``agent/loop.py::fold_result_content`` folds a
-    ``BaseModel`` through ``model_dump(mode="json", ...)`` and never calls
+    line used to claim — ``agent/loop.py::fold_result_content`` never calls
     ``to_plain_text()``. That matters now that ``to_plain_text()`` appends
     caller-supplied ``metadata``: the suffix reaches those two client-facing
     surfaces, never the model's own tool-result content.
+
+    GH-281 (ruling https://github.com/wailuen/a2a-sdk/issues/281#issuecomment-7232996844):
+    a ``wire()`` override reaches MCP ``structuredContent``, both AG-UI
+    frames (``AGENT_ARTIFACT`` and ``TOOL_CALL_RESULT``), the A2A DataPart
+    (A2UI inactive) and the A2UI value; ``MarketBriefing`` keeps its field
+    dict on A2A and ``TOOL_CALL_RESULT``. The model-loop fold uses ``wire()``
+    only when the class overrides ``_Wire.wire``; otherwise it keeps the
+    transcript dump (w050 RT-001 r8). The ``MarketBriefing`` exception is an
+    ``isinstance`` test, so it covers subclasses: a subclass whose ``wire()``
+    returns a dict still gets the field dict on A2A and AG-UI.
 
     Subclasses implement ``_body_text()`` — the card's own rendering — NOT
     ``to_plain_text()``. ``to_plain_text()`` is concrete here and is defined

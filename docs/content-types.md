@@ -89,6 +89,24 @@ an A2UI surface only when the client lists its catalog id in
 `a2uiClientCapabilities.catalogs` (GH-180); otherwise the DataPart carries the
 text and raw-data fallback. AG-UI CUSTOM events are not gated by catalog.
 
+### Overriding `wire()` (GH-281)
+
+A `wire()` override reaches MCP `structuredContent`, the A2A `DataPart` (and
+its text fallback), the AG-UI `AGENT_ARTIFACT` and `TOOL_CALL_RESULT` frames,
+the A2UI `updateDataModel` value, and the model-loop fold (only when it
+returns an object). Values are coerced to JSON, so `Decimal`, `datetime` and
+`UUID` become strings. A return value that is not an object, or one that cannot
+be converted, fails the A2A task with -32006. On AG-UI, a value that cannot be
+converted fails the run with `RUN_ERROR`; a non-object value is sent as is in
+the `AGENT_ARTIFACT` frame (unchanged from earlier releases). On MCP the same cases return an `isError` result with the fixed
+text "tool output not serializable" and no `structuredContent`, because MCP
+requires `structuredContent` to be a JSON object. A `wire()` that itself
+raises is a JSON-RPC -32603 on MCP, as for any other card. `MarketBriefing` and its
+subclasses are the exception: A2A and AG-UI keep its field dict. Ruling:
+https://github.com/wailuen/a2a-sdk/issues/281#issuecomment-7232996844
+
+Keep a `wire()` override inside the class's field schema. MCP advertises the tool's `outputSchema` from the class fields (`model_json_schema()`), not from `wire()`, so an override that renames, drops or retypes keys makes `structuredContent` disagree with the schema Claude.ai was given. Rounding a number or appending to `metadata.caveats` stays inside the schema; changing keys does not.
+
 ### How the model is taught your card's fields (GH-171)
 
 A domain card has no hand-written compact schema, so the prompt lists its

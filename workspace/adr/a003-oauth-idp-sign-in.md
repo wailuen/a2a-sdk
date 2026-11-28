@@ -48,6 +48,8 @@ If both are set, both are required. A missing required claim fails closed with a
 DESIGN.md §5.5 stays: a token minted for the root origin or for `{PUBLIC_URL}/mcp` is accepted
 on every surface (Claude.ai sometimes sends the bare origin as `resource`).
 
+Reaffirmed 2026-11-28, GH-280 (https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065): both resources are interchangeable audiences on `/mcp`, `/v1/*` and `/ag-ui/*`; the per-surface PRM split is for discovery only; the kind-based surface assertion is the privilege boundary.
+
 **PLANNER — `AGENT_SDK_OAUTH_IDP_SURFACES` is dropped.** With audiences equivalent, a per-surface
 choice of approval path creates no boundary: a token approved through the admin-key path for one
 audience is still accepted on the other surface. The setting would therefore only suggest an

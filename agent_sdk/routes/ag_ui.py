@@ -384,7 +384,16 @@ class _RunMapper:
                     content = scrub_unencodable(result)
                 elif isinstance(result, BaseModel):
                     try:
-                        dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+                        # GH-281: wire() for a ContentModel (the AGENT_ARTIFACT
+                        # frame's value); MarketBriefing keeps its field dict.
+                        if isinstance(result, ContentModel) and not isinstance(
+                            result, MarketBriefing
+                        ):
+                            dumped = to_jsonable_python(result.wire())
+                        else:
+                            dumped = result.model_dump(
+                                mode="json", by_alias=True, exclude_none=True
+                            )
                     except Exception:
                         content = _RESULT_FALLBACK
                     else:
@@ -447,7 +456,9 @@ class _RunMapper:
                 # pre-existing field-dict shape (same as the A2A DataPart).
                 data: Any = payload.model_dump(mode="json", by_alias=True, exclude_none=True)
             elif isinstance(payload, ContentModel):
-                data = payload.wire()
+                # Same coercion as the A2A DataPart; no fallback=, so an
+                # unconvertible value raises and the run reports RUN_ERROR.
+                data = to_jsonable_python(payload.wire())
             elif isinstance(payload, BaseModel):
                 data = payload.model_dump(mode="json", by_alias=True, exclude_none=True)
             else:

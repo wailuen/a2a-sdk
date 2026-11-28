@@ -181,6 +181,11 @@ def _etag_json(request: Request, payload: dict[str, Any]) -> Response:
     return JSONResponse(content=payload, headers={"ETag": etag})
 
 
+# Both PRM resources below (bare origin and {PUBLIC_URL}/mcp) are
+# interchangeable token audiences: verify() accepts either on /mcp, /v1/* and
+# /ag-ui/*. The split is for discovery only; the kind-based surface assertion
+# is the privilege boundary. ADR-003 D2, GH-280 ruling:
+# https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065
 def _prm_payload(store: OAuthTokenStore) -> dict[str, Any]:
     return {
         # MCP-scoped resource — canonical_resource is base_url/mcp (§5.5).

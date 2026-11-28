@@ -101,6 +101,7 @@ Wave: w067. Date: 2026-10-25. Source: the wave's final protocol audit (no critic
 - Rule: D5 / mcp-protocol.md §11 (RFC 8707): token aud must be checked at use against THIS resource
 - Description: Audience is validated at issue and persisted, but at use OAuthTokenStore.verify() (agent_sdk/auth/oauth_tokens.py:566-588, called from agent_sdk/auth/middleware.py:131) only checks that aud is in the two-value set {issuer, issuer/mcp}. It never compares the token's aud with the surface being called. A token minted with resource=<base>/mcp is accepted on /v1/* (A2A) and /ag-ui/*, whose PRM says resource=<base> (agent_sdk/routes/oauth.py:176-190). A token minted with aud=<base> is accepted on /mcp, which advertises resource=<base>/mcp. The set is a documented deviation because Claude.ai sends the bare origin, but audience is not enforced per surface. Same server, so this is not token passthrough. Hard MUST 7 is substantially met; this is a tightening, not a blocker for Claude.ai.
 - Fix: Pass the expected audience set per surface into verify(). Require {canonical_resource, issuer} on /mcp if bare-origin equivalence must stay. Require {issuer} on /v1 and /ag-ui, and reject aud=<base>/mcp there. Add a cross-surface rejection test.
+- Note: Covered by GH-280 ruling (keep set-wide): https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065
 
 ### P-021 (medium) — MCP — proto:mcp
 - Rule: D5 / P1 / P9.2: an invalid or expired bearer must yield 401 + WWW-Authenticate so the client can refresh or re-discover
@@ -151,6 +152,7 @@ Wave: w067. Date: 2026-10-25. Source: the wave's final protocol audit (no critic
 - Rule: Auth mode enforced uniformly: per-surface resource/audience
 - Description: agent_sdk/auth/middleware.py _unauthorized sends /mcp callers to the path-suffixed PRM (resource = {base}/mcp) and /v1, /ag-ui callers to the bare PRM (resource = {base}). But OAuthTokenStore.verify (agent_sdk/auth/oauth_tokens.py ~line 577) accepts BOTH audiences on every surface, and require_identity does not check which audience the token carries. A token minted for {base}/mcp works on A2A and AG-UI, and a token minted for the bare origin works on /mcp. The per-surface PRM split therefore advertises a resource boundary that is not enforced. This is consistent with the documented two-value equivalence set (Claude.ai sends the bare origin), so it is a documentation/expectation gap more than a bug.
 - Fix: Either document in DESIGN.md §5.5/§10.3 and docs/protocols.md that both PRM resources are interchangeable audiences accepted on all three surfaces, or bind audience to surface in require_identity (MCP accepts both; /v1 and /ag-ui accept the bare origin) if a real boundary is wanted.
+- Note: Covered by GH-280 ruling (keep set-wide): https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065
 
 ### P-031 (low) — SEAM — proto:seam
 - Rule: Version strings consistent: console A2UI extension URI

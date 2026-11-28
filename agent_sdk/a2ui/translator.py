@@ -48,6 +48,8 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
+from pydantic_core import to_jsonable_python
+
 from ..models.content_types import (
     A2UI_VERSION,
     CATALOG_ID,
@@ -201,7 +203,9 @@ def translate(
         # and DESIGN.md §4.3. Deliberate, not a gap; do not "fix" by switching
         # this branch to wire()/to_plain_text() without re-reading both.
         value: Any = (
-            payload.to_markdown() if isinstance(payload, MarketBriefing) else payload.wire()
+            payload.to_markdown()
+            if isinstance(payload, MarketBriefing)
+            else to_jsonable_python(payload.wire())
         )
     except Exception as exc:
         # SI-2 (RT-004): this is the actual reachable call site for a

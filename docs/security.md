@@ -30,8 +30,64 @@ consumes it atomically. There is no open-until-first-key window.
 ## OAuth 2.1 (the `/mcp` AS)
 
 - S256 PKCE only; dynamic client registration (RFC 7591).
+- Access tokens last `AGENT_SDK_OAUTH_ACCESS_TTL_SECONDS` (GH-283, default 3600,
+  range 600-86400), clamped to the time left in the token family. The floor is
+  600 because Claude.ai refreshes up to 5 minutes before expiry, so a lifetime
+  of 300 seconds or less would force a refresh on nearly every call. A refresh
+  with under 1 second of family left is refused (`invalid_grant`); `expires_in`
+  is never 0. Sibling pairs from the reuse window use the same lifetime. A
+  longer lifetime lengthens revocation lag: revoking drops access tokens only
+  in the current process, so on other workers a revoked user's access token
+  stays valid for up to this lifetime. Keep the 3600 default for Claude.ai
+  connectors.
 - Refresh tokens are single-use and rotate; reuse revokes the whole token
-  family.
+  family, with one bounded exception (GH-282, ruling https://github.com/wailuen/a2a-sdk/issues/282#issuecomment-7232997319).
+  Claude.ai refreshes in parallel when an access token expires, so a repeat of
+  a just-rotated refresh token by the same client within
+  `AGENT_SDK_OAUTH_REFRESH_REUSE_WINDOW_SECONDS` (default 30, range 0-300)
+  gets a fresh sibling pair in the same family, if the family is unexpired,
+  the user requirement is met and fewer than 3 pairs have come from that
+  token. The first pair is never replayed and tokens stay hash-only at rest.
+  A later repeat, a fourth pair, or window `0` revokes the family. The
+  `client_id` check runs first: another client presenting a rotated token is
+  refused without revoking. The cap of 3 means 3 pairs in total per rotated
+  token: the first successor plus 2 siblings. Cleanup: on every rotation, any
+  sibling that was never redeemed is retired once its parent's window has
+  passed and another sibling of that parent has been redeemed. Its access
+  tokens are dropped and its row becomes an unredeemable marker that expires
+  after 24 hours. Usable (unrotated) rows stay bounded; retired markers are
+  bounded by that 24 hour lifetime, not kept for the full family cap. Theft rule: a real client keeps only one sibling. If a second
+  sibling of the same parent is redeemed after the parent's window, or a
+  retired sibling is presented, the family is revoked. After 24 hours an
+  expired retired sibling is refused without a revoke (logged as
+  `reason=retired_sibling_expired`, or `unknown` if a bulk prune removed it
+  first). Each revoke cause logs its
+  own `reason=` (`reuse`, `retired_sibling_presented`,
+  `second_sibling_after_window`). Inside the window,
+  concurrent redemptions of siblings stay allowed. Residual risk: a thief who
+  replays inside the window and then redeems their sibling before the window
+  ends, racing the real client, is not detected.
+  **This is a default-behaviour change** (security): a stolen refresh token
+  replayed within 30 s of the real client's refresh now yields a pair instead
+  of a revoke. Set the window to `0` for the old behaviour.
+- Every refused refresh grant writes one warning log line, so operators can tell
+  why a connector lost its session (GH-284). The client still gets the same
+  `invalid_grant`; the code is never sent to it. Lines carry the code and the
+  first 8 characters of the client_id only, never a token, hash or family id.
+  A refusal that leaves the family alone reads
+  `oauth refresh refused reason=<code> revoked=no client_id=<8>...`; one that revokes the
+  family reads `oauth refresh refused reason=<code> revoked=yes client_id=<8>...`. A
+  grant served inside the reuse window logs the info line
+  `oauth refresh reuse in grace window client_id=<8>...`.
+  - refused: `unknown` (no such token, or its marker was pruned),
+    `expired`, `family_cap` (the row's expiry was clamped to the session end and
+    has passed), `client_mismatch` (token belongs to another client_id; nothing
+    is revoked), `retired_sibling_expired` (a retired sibling older than 24 h).
+  - revoked: `reuse` (repeat after the window, or window 0), `cap_exceeded`
+    (a 4th presentation inside the window), `retired_sibling_presented`,
+    `second_sibling_after_window`, `no_user` (sign-in required but the token has
+    no user), `family_expired` (under 1 second of session left; the family is
+    ending, so it is revoked rather than given a pair).
 - **Audience**: accepted set is exactly `{PUBLIC_URL origin,
   PUBLIC_URL/mcp}`; anything else is a hard 401 (documented deviation from
   strict RFC 8707 single-URI matching — Claude.ai sends the bare origin in
