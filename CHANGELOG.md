@@ -4,7 +4,11 @@ All notable changes to `agent-sdk`. SemVer applies to the stable core
 (DESIGN.md §4.0); provisional surfaces (`agent_sdk.testing`, console
 internals, `contrib/`) may change in minors with notice here.
 
-## [Unreleased]
+## [0.28.0] — 2026-11-28
+
+Commits since v0.27.0: 4eac444 fix: w072 GitHub issues GH-280..284.
+
+🟠 Security: GH-282 changes the default refresh-token reuse behaviour (30 s grace window); set `AGENT_SDK_OAUTH_REFRESH_REUSE_WINDOW_SECONDS=0` to keep the old revoke-on-any-reuse rule.
 
 ### Added
 - GH-284: every refused OAuth refresh grant logs one structured warning with a reason code, so an operator can tell why a session ended. Every refusal logs one line `oauth refresh refused reason=<code> revoked=yes|no client_id=<8>...`; `revoked=yes` only when the family was actually revoked (one line per refusal). The client_id prefix is control-character-stripped before logging. Refused codes: `unknown`, `expired`, `family_cap` (row expiry clamped to the family end has passed), `client_mismatch`, `retired_sibling_expired`. Revoked codes: `reuse`, `cap_exceeded` (4th presentation inside the reuse window), `retired_sibling_presented`, `second_sibling_after_window`, `no_user`, `family_expired`. A repeat of a rotated token inside the reuse window with under 1 second of family left logs `family_expired` and is revoked. A repeat inside the window by a token with no user, or past the pair cap, logs `no_user` or `cap_exceeded`. A grace-window grant logs one info line `oauth refresh reuse in grace window client_id=<8>...`. The codes live in `REFRESH_REFUSED_REASONS`, `REFRESH_REVOKED_REASONS` and `REFRESH_REASON_CODES` in `agent_sdk/auth/oauth_tokens.py`. A retired sibling whose marker was already pruned logs `unknown`. `rotate_refresh` still returns a pair or None and the response body is unchanged (`invalid_grant`); no token, hash or family id is logged. Files: `agent_sdk/auth/oauth_tokens.py`, `docs/security.md`. Tests: `tests/test_gh284_refresh_refusal_reasons.py`, `tests/test_gh282_refresh_reuse_window.py`.
