@@ -33,6 +33,7 @@ from .agent.loop import LOAD_SKILL_TOOL, LoopPolicies
 from .agent.model_client import ModelClient
 from .agent.registry import ToolRegistry, ToolSet
 from .agent.skills import SkillsRegistry
+from .agent.ui_resource import ResolvedUi, resolve_ui
 from .auth.api_keys import ApiKeyStore, BootstrapManager
 from .auth.middleware import AuthRuntime
 from .auth.oauth_tokens import OAuthTokenStore
@@ -777,6 +778,19 @@ class Agent:
                     f"mcp_instructions contains the value of secret field {name!r}; "
                     "remove it (the text is shown to every MCP client)"
                 )
+        ui_resources: dict[str, ResolvedUi] = {}
+        for ui_entry in registry.tier1():
+            ui_decl = ui_entry.decl.ui
+            if ui_decl is None:
+                continue
+            ui_resources[ui_decl.uri] = resolve_ui(
+                ui_entry.name,
+                ui_entry.title,
+                ui_entry.decl.mcp_description or ui_entry.description,
+                ui_decl,
+                secret_values,
+            )
+            logger.info("mcp ui resource registered uri=%s", ui_decl.uri)
         if len(mcp_instructions) > _MCP_INSTRUCTIONS_MAX_CHARS:
             raise ValueError(
                 f"mcp_instructions is {len(mcp_instructions)} characters; "
@@ -978,6 +992,7 @@ class Agent:
         app.state.settings = settings
         app.state.auth = auth
         app.state.registry = registry
+        app.state.ui_resources = ui_resources
         app.state.adapters = {}  # filled at lifespan startup
         app.state.credential_store = credential_store
         app.state.credential_fields = {

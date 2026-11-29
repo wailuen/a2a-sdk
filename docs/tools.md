@@ -110,6 +110,54 @@ By default a tool's description is its docstring, on every surface. Pass
 The agent loop and the agent card still use the docstring. Empty or
 whitespace-only values, and values over 2048 characters, fail at boot.
 
+## `ui=` — an MCP Apps page for a tool
+
+A Tier 1 tool can show an HTML page in hosts that support MCP Apps. The page is
+served over MCP only. The tool still returns its normal text result.
+
+```python
+from pathlib import Path
+from agent_sdk import UiCsp, UiResource
+
+@tools.tool(
+    tier=1,
+    ui=UiResource(
+        uri="ui://alphageo/map",
+        html=Path(__file__).parent / "ui" / "map.html",
+        csp=UiCsp(
+            connect_domains=["https://api.example.com"],
+            resource_domains=[
+                "https://a.tile.openstreetmap.org",
+                "https://b.tile.openstreetmap.org",
+                "https://c.tile.openstreetmap.org",
+            ],
+        ),
+    ),
+)
+async def show_map(inp: MapInput) -> MapResult: ...
+```
+
+- `html` is an absolute `Path` (anchor it with `Path(__file__).parent`) or an inline string.
+- `prefers_border` (bool or `None`) is sent as `_meta.ui.prefersBorder`.
+- `domain`, if set, must be `<32 lowercase hex chars>.claudemcpcontent.com`. It is sent as `_meta.ui.domain`.
+- The page is checked at boot (size, UTF-8, HTML start, secrets). See `docs/security.md`.
+- One tool, one page. Tier 2 tools cannot use `ui`.
+- List each tile host explicitly. Wildcards such as `https://*.example.com` are refused.
+- Claude refuses the whole page if a `frame_domains` entry is an IP address, `localhost`,
+  a single-label or private name, or an Anthropic domain. The SDK accepts these (so local
+  testing works), so keep `frame_domains` to public sites.
+- `base_uri_domains` is sent, but Claude ignores it today.
+- A page cannot call this agent's routes directly: the page runs on a
+  `*.claudemcpcontent.com` origin, which the Origin check and CORS refuse. Call tools
+  through the host instead. `connect_domains` is for other APIs.
+- Any signed-in caller can read the page, even when its tool has `require_role=` or
+  `require_group=`. Do not put gated data in the HTML.
+- A tool with `ui=` but no `emits=` sends the page only the text result, with no
+  `structuredContent`. Add `emits=` if the page needs typed data.
+- The CSP belongs to the page, so it is set on `UiResource`, not on the tool.
+- `tools/list` carries `_meta.ui.resourceUri` and `_meta["ui/resourceUri"]`.
+- Keep the text result. Hosts that cannot show the page use it.
+
 ## Tiers
 
 - **Tier 1 (query):** exposed on A2A *and* MCP `tools/list`. 130s timeout.
@@ -125,7 +173,7 @@ to every protocol from one return value:
   `DataPart` carrying the A2UI message sequence (capability-gated).
 - **AG-UI:** `CUSTOM` events — `AGENT_ARTIFACT` (raw data) and
   `A2UI_UPDATE` (renderable card).
-- **MCP:** the tool's `outputSchema` and `structuredContent`.
+- **MCP:** the tool's `outputSchema` and `structuredContent`. `outputSchema` is left out under `AGENT_SDK_MCP_OUTPUT_SCHEMA=omit`; `structuredContent` is always sent.
 
 `emits` must be a registered content type — a Standard Profile type or a
 domain card you registered ([content-types.md](content-types.md)). Unknown
@@ -155,6 +203,33 @@ async def dispatch(inp: DispatchInput) -> KpiCard | TimeSeriesChart:
   the A2UI extension advertises every member's catalog.
 - A `long_running` tool that declares `emits` and resolves to a value
   matching no member gets a text-only artifact (no card).
+
+## `require_role=` / `require_group=` — limit a tool to some people
+
+```python
+@tools.tool(tier=1, require_role="Portfolio.Read")
+async def get_positions(inp: PositionsIn, *, src: PositionsSource) -> Positions:
+    """Open positions for the desk."""
+```
+
+`Portfolio.Read` is an Entra app role: define it on the app registration, assign
+it to users or groups, and it arrives in the ID token `roles` claim at sign-in.
+Prefer roles over groups. A user in many groups gets a groups overage (the token
+carries no list), and an overage counts as unknown, so a `require_group=` tool
+refuses that user. Roles have no overage.
+
+Rules:
+- Each value is a non-empty string of at most 256 characters with no whitespace or control characters. Anything else fails at import.
+- Set both and the caller must hold both.
+- A call is allowed only for a signed-in user (`Identity.user` set) whose `roles` / `groups` are known and contain the value. No identity, API keys (admin keys included), service keys, the bootstrap token and unknown claims are all refused. The admin try console cannot run a gated tool. There is no override.
+- The tool body, its source adapters and any `resume_handler` never run on a refusal. The caller sees exactly `You do not have access to this tool.` on every surface (MCP: a normal `tools/call` result with `isError: true`; A2A and AG-UI: a failed tool result; admin try: the same text). The log line carries the tool name and a reason class (`no_user`, `missing_role`, `missing_group`, `unknown_claims`), never a value.
+- The check runs on every call, before the per-run result cache, and again when a paused call resumes, against the person who resumes.
+- A committed (scheduled) call to a gated tool is always refused and the commitment is marked failed with reason `no_user`: a committed call has no signed-in user.
+- Gated tools stay listed in `tools/list`, the agent card and the tool specs the model sees. Only the call is refused.
+
+Match is exact and case-sensitive. Copy a group id exactly as the token carries it. A value with a space, a control character or an invisible format character (such as U+200B) is refused at import.
+
+Ruling: https://github.com/wailuen/a2a-sdk/issues/288#issuecomment-7251541276
 
 ## Who is calling
 
@@ -208,9 +283,38 @@ Only `type(err).message` is shown (control characters collapsed, invisible
 format and bidi characters dropped, cut at 256 characters). If nothing is left
 after that, the generic phrase shows. Text passed when raising is never shown.
 Never put input in the class text. A subclass whose class `message` is not a
-non-blank string raises `TypeError` when the class is defined. An unknown pydantic error code (for example one built with
-`PydanticCustomError(f"x_{v}", ...)`) is never echoed; it shows
+non-blank string raises `TypeError` when the class is defined.
+
+A custom error code is itself never echoed (a built-in code may still show as
+the bare code). A custom code that is not listed in `input_error_types` (for
+example one built with `PydanticCustomError(f"x_{v}", ...)`) still shows
 "input failed validation".
+
+#### Showing a template (`input_error_types`)
+
+To show the text of a custom error, list its code on the tool:
+
+```python
+@tools.tool(input_error_types={"location_xor"})
+async def find_place(inp: PlaceInput) -> PlaceResult: ...
+
+# in the model_validator:
+raise PydanticCustomError("location_xor", "give address or latitude+longitude, not both")
+```
+
+Each code must match `^[a-z][a-z0-9_]{0,63}$` and must not be a built-in
+pydantic code or `unknown_argument`; otherwise decoration fails. A listed code
+shows its template text only when the error carries no context values, the
+template has no `{` or `}`, and it is at most 200 characters. The text is
+cleaned by `safe_line_text` (control characters collapsed to a space, invisible
+format and bidi characters dropped). If any of that fails, the generic phrase
+shows. The SDK never adds the input value itself.
+
+The template must be a string literal. A `PydanticCustomError` template is
+built when you raise it, so an f-string such as
+`PydanticCustomError("location_xor", f"got {self.address}")` has no braces
+left and the SDK cannot detect it. The tool author owns that risk: never
+interpolate input into a template of a listed code.
 
 ### Allowed values (`Literal` and `Enum` fields)
 

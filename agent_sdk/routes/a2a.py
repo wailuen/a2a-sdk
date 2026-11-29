@@ -584,9 +584,9 @@ def _create_task_record(
     task.history = [history_entry]
     record = request.app.state.task_store.create(task, identity)
     config = params.configuration
-    if config is not None and config.accepted_output_modes:
-        record.accepted_output_modes = list(config.accepted_output_modes)
-    record.a2ui_opted_in = a2ui_opted_in
+    record.set_submit_state(
+        config.accepted_output_modes if config is not None else None, a2ui_opted_in
+    )
     # A2A §3 contextId continuation: carry prior conversation history into the
     # new task so the model can reference entities from earlier turns.
     # RT-002/RT-B-202: bridge_context_messages (agent/loop.py) re-asserts the
@@ -668,7 +668,7 @@ def _strict_json_response(
         except ValueError:
             logger.error("a2a response body not serializable")
             return a2a_error(
-                A2A_INVALID_AGENT_RESPONSE, "invalid agent response", headers=headers
+                A2A_INVALID_AGENT_RESPONSE, _INVALID_RESPONSE_TEXT, headers=headers
             )
         logger.warning("a2a response body held unencodable text; replaced")
     return Response(content=body, media_type="application/json", headers=headers)

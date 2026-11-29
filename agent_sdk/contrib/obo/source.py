@@ -149,6 +149,10 @@ class GraphSource(SourceAdapter):
 
     # ── Graph calls (host-pinned, auth injected) ──
     def _graph_url(self, path: str) -> str:
+        """Join ``path`` onto the Graph base. ``path`` is joined as written: a
+        path segment that comes from user input (an id, a name, a drive item)
+        MUST go through ``url_segment`` (strings) or ``safe_id`` (ids) first
+        (SI-3), or it can climb out of its segment with ``/`` or ``..``."""
         if path.startswith("http://") or path.startswith("https://"):
             return path  # caller passed an absolute URL; _check_host still gates it
         return f"{self._api_base}/{path.lstrip('/')}"

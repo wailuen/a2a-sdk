@@ -432,7 +432,7 @@ Manifest:    .claude/.harness-manifest.json ✓
                      (workspace/todos/plan.md + w001-*.md)
   3. /wave w001    — implement → unit redteam → phase redteam →
      /wave w002      protocol audit → codify → archive
-     ...             zero-tolerance: no finding survives a wave
+     ...             no critical/high finding survives a wave
   4. /agent-verify — full A2A + MCP + OAuth-chain conformance check
 
   Day-2 operations:

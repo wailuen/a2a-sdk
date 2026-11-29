@@ -7,13 +7,19 @@ what envelope to put in it. Two conformant channels (a2a-advisor pass):
   spec-sanctioned, machine-readable discovery path. NOT a ``securityScheme``:
   the vendor key is a per-tenant credential carried ON TOP of the agent's own
   bearer auth, not the thing that authenticates the agent.
-- MCP: human-readable ``instructions`` on the ``initialize`` result, which
-  Claude.ai injects into model context (the only reliable channel there).
+- MCP: human-readable ``instructions`` on the ``initialize`` result. Callers
+  of kind ``api_key`` (service keys included) and ``bootstrap`` get the full
+  note: source and field names plus the ``X-Agent-Credentials`` header.
+  Every other caller (``oauth`` callers such as Claude.ai connector users,
+  who cannot set that header, an unbound identity, or any other kind) gets
+  one fixed sentence with no header, source or field name
+  (GH-286, https://github.com/wailuen/a2a-sdk/issues/286#issuecomment-7248176960).
 
-Both are built from the SAME registered-source field declarations, so they
-never drift. Only field NAMES are ever surfaced — never values (secrets
-hygiene). When no source declares credentials, both builders return ``None``
-and neither surface mentions forwarding.
+The A2A extension always lists the fields; the MCP note lists them (and names
+the header) only for ``api_key`` and ``bootstrap`` callers. Both still come from the SAME
+registered-source field declarations. Only field NAMES are ever surfaced —
+never values (secrets hygiene). When no source declares credentials, both
+builders return ``None`` and neither surface mentions forwarding.
 """
 
 from __future__ import annotations
@@ -39,9 +45,24 @@ def credential_sources_map(credential_fields: _CredFields) -> dict[str, list[str
     }
 
 
-def forwarding_instructions(credential_fields: _CredFields) -> str | None:
+_SHORT_NOTE = (
+    "If a tool reports a configuration or authentication error, the credential "
+    "is unavailable — ask the user to configure it rather than retrying."
+)
+
+
+def forwarding_instructions(
+    credential_fields: _CredFields, *, restricted: bool
+) -> str | None:
     """Human-readable ``initialize.instructions`` text, or None when no source
     declares credentials.
+
+    Audience switch (GH-286): with ``restricted=True`` the text is one fixed
+    sentence naming no source, field or header. With ``restricted=False`` it
+    is the full note. ``restricted`` has no default, so every caller must
+    choose; the MCP route passes
+    ``restricted=False`` only for ``api_key`` (service keys included) and
+    ``bootstrap`` callers.
 
     Phrased as AMBIENT operator context, not an action directive: Claude.ai
     injects this into MODEL context, and the model cannot set request headers.
@@ -52,6 +73,8 @@ def forwarding_instructions(credential_fields: _CredFields) -> str | None:
     sources = credential_sources_map(credential_fields)
     if not sources:
         return None
+    if restricted:
+        return _SHORT_NOTE
     catalogue = "; ".join(f"{name}: {', '.join(fields)}" for name, fields in sources.items())
     return (
         "This server uses vendor API credentials configured by the operator "

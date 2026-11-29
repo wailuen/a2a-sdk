@@ -859,6 +859,8 @@ def _counting_client(card, stream_body, gets, posts, *, card_delay=0.0, post_sta
             return httpx.Response(statuses.pop(0), content=b"")
         return httpx.Response(200, content=stream_body)
 
+    # MockTransport: build_app cannot delay the card fetch or script a status
+    # sequence per POST, and the tests count requests on the wire.
     return httpx.AsyncClient(base_url="http://t", transport=httpx.MockTransport(handler))
 
 
@@ -1035,6 +1037,7 @@ async def test_mcp_missing_protocol_version_is_error_without_echo(tmp_path):
 
     kf = tmp_path / "key"
     kf.write_text("tok")
+    # MockTransport: a real server always sends protocolVersion in initialize.
     async with McpClient("http://t", key_file=kf, transport=httpx.MockTransport(handler)) as c:
         with pytest.raises(McpError) as ei:
             await c.initialize()

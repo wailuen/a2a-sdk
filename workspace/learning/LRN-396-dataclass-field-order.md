@@ -14,7 +14,7 @@ date: 2026-10-15
 A privilege flag was inserted mid-dataclass instead of last or keyword-only.
 
 ## Check
-Verify `service` is the last field or `kw_only=True` in agent_sdk/auth/identity.py. Run a test building Identity positionally in the old field order and assert service is False. Confirm CHANGELOG Added names Identity.service.
+The first six fields of `Identity` (kind, subject, admin, label, user, service) keep their order. Any newer field is appended after all existing ones (or is `kw_only=True`), with a safe default (`roles` and `groups` trail `service`). Run a test building Identity with the previous full positional list and assert the new fields keep their defaults: tests/test_gh288_identity_claims.py::test_positional_compat_and_frozen. Confirm CHANGELOG Added names each new field.
 
 ## Prevention
 New fields on exported dataclasses in agent_sdk.auth go last or keyword-only, default safe, with a positional-compat test.

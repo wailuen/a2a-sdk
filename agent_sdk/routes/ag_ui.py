@@ -394,7 +394,10 @@ class _RunMapper:
                             dumped = result.model_dump(
                                 mode="json", by_alias=True, exclude_none=True
                             )
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning(
+                            "ag-ui tool result not serializable: %s", type(exc).__name__
+                        )
                         content = _RESULT_FALLBACK
                     else:
                         content = _tool_json(dumped, _RESULT_FALLBACK)

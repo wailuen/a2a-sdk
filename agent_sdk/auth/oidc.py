@@ -25,6 +25,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from agent_sdk.auth.identity import claim_set
 from agent_sdk.common.http import _is_non_public_ip
 from agent_sdk.common.redact import sanitize_text
 
@@ -275,6 +276,12 @@ class OidcRelyingParty:
 
     async def validate_id_token(self, token: str, nonce: str) -> tuple[str, str | None]:
         """Verify the ID token; return ``(user, label)`` or raise ``IdpDenied``."""
+        result = await self.validate_id_token_claims(token, nonce)
+        return result.user, result.label
+
+    async def validate_id_token_claims(self, token: str, nonce: str) -> IdpSignIn:
+        """Like :meth:`validate_id_token`, plus the stored roles/groups sets
+        (GH-288), read from the same claims dict as the sign-in checks."""
         jwt = _import_jwt()
         cfg = self._config
         if not isinstance(token, str) or not token or len(token) > _MAX_TOKEN_LEN:
@@ -345,16 +352,18 @@ class OidcRelyingParty:
         else:
             user = sub
 
+        raw_roles = claims.get("roles")
+        raw_groups = claims.get("groups")
+        names = claims.get("_claim_names")
+        overage = (isinstance(names, dict) and "groups" in names) or bool(claims.get("hasgroups"))
+
         if cfg.required_role:
-            roles = claims.get("roles")
-            if not isinstance(roles, list) or cfg.required_role not in roles:
+            if not isinstance(raw_roles, list) or cfg.required_role not in raw_roles:
                 raise IdpDenied("missing_role")
         if cfg.required_group:
-            names = claims.get("_claim_names")
             if isinstance(names, dict) and "groups" in names:
                 raise IdpDenied("group_overage")
-            groups = claims.get("groups")
-            if not isinstance(groups, list) or cfg.required_group not in groups:
+            if not isinstance(raw_groups, list) or cfg.required_group not in raw_groups:
                 raise IdpDenied("missing_group")
 
         raw_label = claims.get("preferred_username") or claims.get("email")
@@ -363,7 +372,20 @@ class OidcRelyingParty:
             if isinstance(raw_label, str) and raw_label
             else None
         )
-        return user, label
+        return IdpSignIn(
+            user,
+            label,
+            claim_set(raw_roles),
+            None if overage else claim_set(raw_groups),
+        )
+
+
+@dataclass(frozen=True)
+class IdpSignIn:
+    user: str
+    label: str | None
+    roles: frozenset[str] | None = field(default=None, repr=False)
+    groups: frozenset[str] | None = field(default=None, repr=False)
 
 
 def _import_jwt() -> Any:
@@ -393,6 +415,8 @@ class ConsentTicket:
     label: str | None
     binding_hash: str = field(repr=False)
     expires_at: float
+    roles: frozenset[str] | None = field(default=None, repr=False)
+    groups: frozenset[str] | None = field(default=None, repr=False)
 
 
 class IdpFlowStore:
@@ -493,11 +517,20 @@ class IdpFlowStore:
         return flow
 
     def put_consent(
-        self, flow: FlowState, *, user: str, label: str | None, binding: str
+        self,
+        flow: FlowState,
+        *,
+        user: str,
+        label: str | None,
+        binding: str,
+        roles: frozenset[str] | None = None,
+        groups: frozenset[str] | None = None,
     ) -> str:
         return self._insert(
             self._tickets,
-            ConsentTicket(flow, user, label, _bind(binding), _now() + self._consent_ttl),
+            ConsentTicket(
+                flow, user, label, _bind(binding), _now() + self._consent_ttl, roles, groups
+            ),
         )
 
     def pop_consent(self, ticket: str, binding: str) -> ConsentTicket | None:

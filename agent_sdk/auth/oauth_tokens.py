@@ -71,13 +71,13 @@ import math
 import secrets
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..common.redact import safe_error_text
 from ..credentials.store import NS_OAUTH_CLIENTS, NS_OAUTH_REFRESH, CredentialStore
 from ..models.errors import AgentError, ErrorCategory
-from .identity import Identity
+from .identity import Identity, stored_claim_set
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +176,8 @@ class _AuthCode:
     expires_at: float
     user: str | None = None
     label: str | None = None
+    roles: frozenset[str] | None = field(default=None, repr=False)
+    groups: frozenset[str] | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -188,6 +190,8 @@ class _AccessToken:
     expires_at: float
     user: str | None = None
     pair_id: str = ""
+    roles: frozenset[str] | None = field(default=None, repr=False)
+    groups: frozenset[str] | None = field(default=None, repr=False)
 
 
 def verify_pkce_s256(code_verifier: str, code_challenge: str) -> bool:
@@ -404,6 +408,8 @@ class OAuthTokenStore:
         audience: str,
         user: str | None = None,
         label: str | None = None,
+        roles: frozenset[str] | None = None,
+        groups: frozenset[str] | None = None,
     ) -> str:
         code = secrets.token_urlsafe(32)
         self._codes[_hash(code)] = _AuthCode(
@@ -415,6 +421,8 @@ class OAuthTokenStore:
             expires_at=_now() + CODE_TTL_SECONDS,
             user=user,
             label=label,
+            roles=roles,
+            groups=groups,
         )
         while len(self._codes) > _MAX_CODES:
             self._codes.popitem(last=False)
@@ -448,6 +456,8 @@ class OAuthTokenStore:
             "audience": record.audience,
             "user": record.user,
             "label": record.label,
+            "roles": record.roles,
+            "groups": record.groups,
         }
 
     # ── access tokens (memory-only) + refresh tokens (persisted) ──
@@ -464,6 +474,8 @@ class OAuthTokenStore:
         family_expires_at: float | None = None,
         lineage: dict[str, Any] | None = None,
         now: float | None = None,
+        roles: frozenset[str] | None = None,
+        groups: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         """Mint an access+refresh pair sharing one rotation family. The
         audience travels from the code metadata into both tokens and survives
@@ -471,6 +483,9 @@ class OAuthTokenStore:
         family = family_id or secrets.token_urlsafe(16)
         if now is None:
             now = _now()
+        # GH-288: bound the persisted row whatever the caller passes (fail closed).
+        roles = None if roles is None else stored_claim_set(roles)
+        groups = None if groups is None else stored_claim_set(groups)
         if family_expires_at is None and family_id is None and self._session_ttl is not None:
             family_expires_at = now + self._session_ttl
         access_ttl: float = self._access_ttl
@@ -494,6 +509,8 @@ class OAuthTokenStore:
             expires_at=now + access_ttl,
             user=user,
             pair_id=pair_id,
+            roles=roles,
+            groups=groups,
         )
         while len(self._access) > _MAX_ACCESS_TOKENS:
             self._access.popitem(last=False)
@@ -514,6 +531,10 @@ class OAuthTokenStore:
             refresh_record.update(lineage)
         if user is not None:
             refresh_record["user"] = user
+        if roles is not None:
+            refresh_record["roles"] = sorted(roles)
+        if groups is not None:
+            refresh_record["groups"] = sorted(groups)
         if family_expires_at is not None:
             refresh_record["family_expires_at"] = family_expires_at
         self._store.set(NS_OAUTH_REFRESH, _hash(refresh), json.dumps(refresh_record))
@@ -755,6 +776,8 @@ class OAuthTokenStore:
             label=label,
             family_id=family_id or None,
             user=tombstone.get("user"),
+            roles=stored_claim_set(tombstone.get("roles")),
+            groups=stored_claim_set(tombstone.get("groups")),
             family_expires_at=family_cap,
             lineage={"parent_group": group, "parent_rotated_at": rotated_at},
             now=now,
@@ -918,6 +941,8 @@ class OAuthTokenStore:
             admin=False,
             label=record.label or f"oauth:{record.client_id[:8]}",
             user=record.user,
+            roles=stored_claim_set(record.roles),
+            groups=stored_claim_set(record.groups),
         )
 
     # ── revocation (RFC 7009) ──

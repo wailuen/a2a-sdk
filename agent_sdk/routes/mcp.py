@@ -43,9 +43,10 @@ change. See ``_MAX_GET_STREAMS`` for the reject-over-evict rationale.
 
 Methods: ``initialize`` (echo the client's protocolVersion when supported,
 else our highest), ``ping``, ``tools/list`` (Tier 1 only — surface parity rule
-§5.6; ``outputSchema`` only when the tool declares ``emits``), ``tools/call``
-(text block always + ``structuredContent`` only under a declared output
-schema; tool failures are ``isError: true`` results, NEVER JSON-RPC errors).
+§5.6; ``outputSchema`` only when the tool declares ``emits`` and the output-schema
+setting is ``full``), ``tools/call``
+(text block always + ``structuredContent`` only when the tool declares
+``emits``; tool failures are ``isError: true`` results, NEVER JSON-RPC errors).
 A Tier-1 tool that returns/yields no terminal value (``None``) is NOT a
 failure — regardless of whether it declares ``emits``, it folds to
 ``isError: false`` with an empty text block and no ``structuredContent``,
@@ -62,6 +63,13 @@ non-empty; bad arguments get the registry's GH-196 argument-error shape.
 negative cursor → -32602 ``invalid cursor`` (GH-236). With
 ``AGENT_SDK_MCP_SCHEMA_MODE=strict`` ``tools/list`` schemas are flattened
 (``common/schema.py``).
+``resources/list``, ``resources/read`` and ``resources/templates/list`` exist
+only when a Tier 1 tool declares an MCP Apps page (``ui=UiResource(...)``,
+GH-285); otherwise -32601. ``initialize`` then advertises
+``resources: {listChanged: false}`` (no ``subscribe``), and ``tools/list``
+entries for those tools carry ``_meta`` with the page URI. ``resources/list``
+shares the cursor path above; ``resources/read`` is an exact-string lookup
+(miss → -32002 ``resource not found``, never echoing the URI).
 ``notifications/*`` → 202 empty, never answered (``notifications/cancelled``
 additionally ends a waiting SSE-mode ``tools/call``, GH-224). Per spec §10 the client
 MUST send ``MCP-Protocol-Version`` on every non-``initialize`` request, and
@@ -122,8 +130,9 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import to_jsonable_python
 from starlette.background import BackgroundTask
 
-from ..auth.context import bind_identity, unbind_identity
+from ..auth.context import bind_identity, current_identity, unbind_identity
 from ..auth.identity import Identity
+from ..agent.ui_resource import UI_MIME_TYPE, ui_meta
 from ..auth.middleware import require_identity
 from ..common.body import BodyTooLarge, is_json_content_type, read_capped_body
 from ..common.admission import (
@@ -148,7 +157,14 @@ from ..common import sse as sse_mod
 from ..common.sse import HEARTBEAT, SSE_HEADERS, sse_data
 from ..common.text import cap_whole_entries
 from ..agent.loop import LOAD_SKILL_TOOL, ToolInterrupt, resolve_tool_timeout, safe_validation_message
-from ..agent.registry import ToolInputValidationError, _unknown_argument_error, match_emits_type
+from ..agent.registry import (
+    TOOL_ACCESS_REFUSAL,
+    ToolAccessDenied,
+    ToolInputValidationError,
+    _unknown_argument_error,
+    enforce_tool_access,
+    match_emits_type,
+)
 from ..credentials import forwarding
 from ..models.content_types import ContentModel, MarketBriefing
 from ..models.errors import AgentError
@@ -169,9 +185,10 @@ MCP_ELICIT_CANCELLED = "The request was cancelled before the user answered."
 MCP_ELICIT_NO_ANSWER = "No answer was received from the user in time."
 MCP_ELICIT_INVALID = "The user's answer did not match the requested form."
 MCP_ELICIT_ERROR = "The client could not collect the user's answer."
-# No resume_handler on a tool that declares `emits`: the tool advertises an
-# outputSchema, so a success without structuredContent would break MCP
-# structured output, and user-typed content must never become typed output.
+# No resume_handler on an `emits` tool: the tool declares emits, so its result
+# must carry typed structuredContent in both output-schema modes; a success
+# without it would break MCP structured output, and user-typed content must
+# never become typed output.
 MCP_ELICIT_NO_HANDLER_EMITS = "The user's answer cannot be returned for this tool."
 MCP_ELICIT_TOO_LARGE = "The user's answer was too large to return."
 _ELICITATION_MIN_VERSION = "2025-06-18"
@@ -282,6 +299,9 @@ _INVALID_REQUEST = -32600
 _METHOD_NOT_FOUND = -32601
 _INVALID_PARAMS = -32602
 _INTERNAL_ERROR = -32603
+# MCP resources spec: resource not found (distinct from the -32602 sentinel).
+_RESOURCE_NOT_FOUND = -32002
+_RESOURCE_NOT_FOUND_TEXT = "resource not found"
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +644,20 @@ async def _dispatch(
             if "__jrpc_error__" in got:
                 return _error(request_id, _INVALID_PARAMS, got["__jrpc_error__"])
             return _result(request_id, got)
+        if method == "resources/list" and _ui_resources(app):
+            listed = _handle_resources_list(app, params)
+            if "__jrpc_error__" in listed:
+                return _error(request_id, _INVALID_PARAMS, listed["__jrpc_error__"])
+            return _result(request_id, listed)
+        if method == "resources/read" and _ui_resources(app):
+            read = _handle_resources_read(app, params)
+            if "__jrpc_error__" in read:
+                return _error(request_id, _INVALID_PARAMS, read["__jrpc_error__"])
+            if "__jrpc_not_found__" in read:
+                return _error(request_id, _RESOURCE_NOT_FOUND, read["__jrpc_not_found__"])
+            return _result(request_id, read)
+        if method == "resources/templates/list" and _ui_resources(app):
+            return _result(request_id, {"resourceTemplates": []})
         if method == "tools/call":
             result = await _handle_tools_call(app, params, call)
             if isinstance(result, dict) and "__jrpc_error__" in result:
@@ -684,18 +718,31 @@ def _handle_initialize(app: Any, params: dict[str, Any]) -> dict[str, Any]:
     capabilities: dict[str, Any] = {"tools": {"listChanged": False}}
     if _skills_mode(app) == "prompts":
         capabilities["prompts"] = {"listChanged": False}
+    if _ui_resources(app):
+        capabilities["resources"] = {"listChanged": False}
     result: dict[str, Any] = {
         "protocolVersion": version,
         "capabilities": capabilities,
         "serverInfo": server_info,
     }
-    # Surface the per-call credential header to Claude.ai, which injects
-    # instructions into model context (a2a-advisor). Omitted entirely when no
-    # source declares credentials, so the handshake stays minimal otherwise.
+    # Credential note by caller kind (GH-286, ruling
+    # https://github.com/wailuen/a2a-sdk/issues/286#issuecomment-7248176960):
+    # only api_key (service keys included) and bootstrap callers get the full
+    # note (source and field names plus the X-Agent-Credentials header); every
+    # other caller (oauth, Claude.ai connector users among them, an unbound
+    # identity or any future kind) gets one fixed sentence with no header,
+    # source or field name. Omitted entirely when no source
+    # declares credentials, so the handshake stays minimal otherwise.
     from ..credentials.card import forwarding_instructions
 
+    caller = current_identity()
     parts = [
-        forwarding_instructions(getattr(app.state, "credential_fields", {})),
+        forwarding_instructions(
+            getattr(app.state, "credential_fields", {}),
+            restricted=not (
+                caller is not None and caller.kind in {"api_key", "bootstrap"}
+            ),
+        ),
         getattr(app.state, "mcp_instructions", None),
     ]
     instructions = "\n\n".join(p for p in parts if p)
@@ -815,9 +862,56 @@ def _handle_prompts_get(app: Any, params: dict[str, Any]) -> dict[str, Any]:
     return {"__jrpc_error__": _SKILL_NOT_FOUND}
 
 
+def _ui_resources(app: Any) -> dict[str, Any]:
+    return getattr(app.state, "ui_resources", None) or {}
+
+
+def _handle_resources_list(app: Any, params: dict[str, Any]) -> dict[str, Any]:
+    entries = list(_ui_resources(app).values())
+    try:
+        page, next_cursor = _page(entries, params.get("cursor"))
+    except _InvalidCursor:
+        return {"__jrpc_error__": _INVALID_CURSOR}
+    resources: list[dict[str, Any]] = []
+    for res in page:
+        item: dict[str, Any] = {"uri": res.uri, "name": res.tool_name}
+        if res.title:
+            item["title"] = res.title
+        if res.description:
+            item["description"] = res.description
+        item["mimeType"] = UI_MIME_TYPE
+        item["_meta"] = ui_meta(res)
+        resources.append(item)
+    result: dict[str, Any] = {"resources": resources}
+    if next_cursor is not None:
+        result["nextCursor"] = next_cursor
+    return result
+
+
+def _handle_resources_read(app: Any, params: dict[str, Any]) -> dict[str, Any]:
+    uri = params.get("uri")
+    if not isinstance(uri, str):
+        return {"__jrpc_error__": "resources/read requires a 'uri' string"}
+    # SI-2: exact-string lookup; the requested URI is never echoed.
+    res = _ui_resources(app).get(uri)
+    if res is None:
+        return {"__jrpc_not_found__": _RESOURCE_NOT_FOUND_TEXT}
+    return {
+        "contents": [
+            {
+                "uri": res.uri,
+                "mimeType": UI_MIME_TYPE,
+                "text": res.html_text,
+                "_meta": ui_meta(res),
+            }
+        ]
+    }
+
+
 def _handle_tools_list(app: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     """Tier 1 only (§5.6). ``outputSchema`` appears ONLY when the tool
-    declares ``emits`` — structuredContent is never emitted unclaimed.
+    declares ``emits`` and ``mcp_output_schema`` is ``full`` —
+    structuredContent is never emitted without ``emits``.
     Supports cursor/nextCursor pagination (PAGE_SIZE=64); a bad cursor returns
     the ``__jrpc_error__`` sentinel (-32602). Under ``mcp_skills="tool"`` the
     ``load_skill`` tool is appended when the catalog is non-empty (prompts/list
@@ -841,6 +935,7 @@ def _handle_tools_list(app: Any, params: dict[str, Any] | None = None) -> dict[s
         return {"__jrpc_error__": _INVALID_CURSOR}
 
     strict = app.state.settings.mcp_schema_mode == "strict"
+    list_output_schema = app.state.settings.mcp_output_schema == "full"
     tools: list[dict[str, Any]] = []
     for entry in page_entries:
         if entry is skill_tool:
@@ -853,11 +948,14 @@ def _handle_tools_list(app: Any, params: dict[str, Any] | None = None) -> dict[s
         }
         if entry.title:
             tool["title"] = entry.title
-        output_schema = entry.output_schema()
+        output_schema = entry.output_schema() if list_output_schema else None
         if output_schema is not None:
             tool["outputSchema"] = _tool_schema(output_schema, strict)
         if entry.annotations:
             tool["annotations"] = entry.annotations
+        if entry.decl.ui is not None:
+            uri = entry.decl.ui.uri
+            tool["_meta"] = {"ui": {"resourceUri": uri}, "ui/resourceUri": uri}
         tools.append(tool)
 
     result: dict[str, Any] = {"tools": tools}
@@ -931,6 +1029,13 @@ def _tool_failure(
     ``resume_handler``, which never goes through input-model coercion, so a
     ``ToolInputValidationError`` is not rendered against ``input_model`` (it
     takes the generic branch, as in agent/loop.py)."""
+    if isinstance(exc, ToolAccessDenied):
+        # GH-288: fixed text, never a role/group value; the reason class was
+        # already logged where the check ran.
+        return {
+            "content": [{"type": "text", "text": TOOL_ACCESS_REFUSAL}],
+            "isError": True,
+        }
     if isinstance(exc, AgentError):
         # AgentError.public() is the consumer-safe shape (no inputs/secrets).
         public = exc.public()
@@ -947,14 +1052,20 @@ def _tool_failure(
         return {"content": [{"type": "text", "text": text}], "isError": True}
     if isinstance(exc, ToolInputValidationError) and not resumed:
         # RT-004/GH-135: mirror agent/loop.py's ToolInputValidationError branch
-        # — safe_validation_message keeps only loc + type (schema-declared
-        # field names and Pydantic type codes), never exc's raw msg/input
-        # (SI-2), so the model gets a correctable diagnostic instead of the
-        # opaque generic fallback below. GH-135: this discriminator is raised
+        # — safe_validation_message renders loc plus a type-derived phrase
+        # (SI-2); e['msg'] is read only for an allow-listed, ctx-free,
+        # brace-free, literal-template type, then cleaned by safe_line_text and
+        # replaced by the generic phrase if over 200 chars; e['input'] is never read. So the model gets a
+        # correctable diagnostic instead of the opaque generic fallback below. GH-135: this discriminator is raised
         # ONLY by the input-model coercion step, never by the tool body, so a
         # body-raised ValidationError falls through to that generic fallback
         # instead of being misreported as caller input here.
-        text = safe_validation_message(name, exc.validation_error, entry.decl.input_model)
+        text = safe_validation_message(
+            name,
+            exc.validation_error,
+            entry.decl.input_model,
+            input_error_types=entry.decl.input_error_types,
+        )
         logger.warning("mcp tool input validation failed tool=%s", name)
         return {"content": [{"type": "text", "text": text}], "isError": True}
     # Message stays generic — nothing caller-supplied is echoed.
@@ -1084,7 +1195,8 @@ def _finish_tool_result(entry: Any, name: str, artifact: Any) -> dict[str, Any]:
         "content": [{"type": "text", "text": _tool_text(artifact)}],
         "isError": False,
     }
-    # structuredContent ONLY under a declared output schema (emits), and only
+    # structuredContent ONLY when the tool declares emits, whether or not
+    # tools/list lists its outputSchema (GH-287), and only
     # when the artifact actually is a model we can serialize against it.
     # RTGA-001: MarketBriefing is the sole prose-exception type. On the
     # AG-UI/A2A wire its value is a bare markdown string (to_markdown()),
@@ -1108,7 +1220,8 @@ def _finish_tool_result(entry: Any, name: str, artifact: Any) -> dict[str, Any]:
                 # Same coercion as the A2A DataPart and AG-UI frames (no
                 # fallback=): Decimal/datetime/UUID become strings.
                 dumped = to_jsonable_python(wired)
-            except Exception:
+            except Exception as exc:
+                logger.warning("mcp tool output conversion failed: %s", type(exc).__name__)
                 dumped = None
             # MCP 2025-06-18: structuredContent is always a JSON object.
             if not isinstance(dumped, dict):
@@ -1304,7 +1417,7 @@ async def _elicit_interrupt(
     call.phase = "wait"
     call.put(sse_data(wire))
     try:
-        reply = await asyncio.wait_for(future, app.state.settings.mcp_elicitation_timeout_seconds)
+        answer = await asyncio.wait_for(future, app.state.settings.mcp_elicitation_timeout_seconds)
     except asyncio.TimeoutError:
         # MCP cancellation: tell the client its form is no longer wanted
         # before the final response ends the stream.
@@ -1329,6 +1442,7 @@ async def _elicit_interrupt(
         table.discard(request_id)
     # The phase flips in the same step the accept is taken (no await between).
     call.phase = "resume"
+    reply = answer.message
     if "error" in reply:
         return _elicit_text_result(MCP_ELICIT_ERROR)
     result = reply.get("result")
@@ -1361,6 +1475,10 @@ async def _elicit_interrupt(
         if len(body) > _ELICIT_CONTENT_MAX_CHARS:
             return _elicit_text_result(MCP_ELICIT_TOO_LARGE)
         return {"content": [{"type": "text", "text": body}], "isError": False}
+    try:
+        enforce_tool_access(entry.decl, answer.identity)
+    except ToolAccessDenied as denied:
+        return _tool_failure(denied, name, entry, timeout, resumed=True)
     try:
         artifact = await asyncio.wait_for(handler({"status": None, "payload": content}), timeout)
     except ToolInterrupt:
@@ -1638,7 +1756,7 @@ async def mcp_post(
         # _session_alive above (live_version is None for a session-less POST).
         if live_version is not None and presented_session is not None:
             if not _pending_table(request.app).resolve(
-                message.get("id"), owner, presented_session, message
+                message.get("id"), owner, presented_session, message, identity
             ):
                 logger.info("mcp client response ignored")
         return Response(status_code=202, headers=base_headers)
@@ -2008,14 +2126,14 @@ async def mcp_messages(
         # RTGA-003: use put_nowait to avoid blocking indefinitely on a full/dead queue.
         try:
             queue.put_nowait(
-                json.dumps(_error(None, _PARSE_ERROR, _parse_failure_text(exc)))
+                dumps_strict(_error(None, _PARSE_ERROR, _parse_failure_text(exc)))
             )
         except asyncio.QueueFull:
             return _queue_full()
         return Response(status_code=202)
     if not isinstance(message, dict):
         try:
-            queue.put_nowait(json.dumps(_error(None, _INVALID_REQUEST, "invalid request")))
+            queue.put_nowait(dumps_strict(_error(None, _INVALID_REQUEST, "invalid request")))
         except asyncio.QueueFull:
             return _queue_full()
         return Response(status_code=202)

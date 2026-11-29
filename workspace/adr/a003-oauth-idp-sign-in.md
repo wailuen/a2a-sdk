@@ -103,7 +103,7 @@ Clients keep DCR, PKCE S256, PRM, AS metadata, token, refresh and revoke unchang
    generic `access_denied` redirect to the client. Otherwise it exchanges the code at the
    token endpoint as a confidential client (`client_secret_post`, PKCE verifier), validates
    the ID token, applies D1's optional claim checks, and renders the consent page (D9).
-3. `POST /oauth/idp/consent` (single-use consent ticket) → `mint_code(..., user=..., label=...)`
+3. `POST /oauth/idp/consent` (single-use consent ticket) → `mint_code(..., user=..., label=..., roles=..., groups=...)`
    and 303 to the client's `redirect_uri` with `code` + the client's original `state`.
 
 Browser-binding cookie: `__Host-agent_sdk_idp`, random value, `HttpOnly; Secure; SameSite=Lax;
@@ -135,6 +135,21 @@ Why not overload `subject` with the user: `subject == client_id` is load-bearing
 `revoke_by_value`, the per-ORG cap documentation, and audit logs; overloading would silently
 change all three. Existing tasks stay valid: with `oauth_idp=none` nothing changes, and turning
 sign-in on requires a restart, which already empties the memory-only task store.
+
+**D5 note (GH-288) — roles and groups.** `Identity` also gains `roles: frozenset[str] | None = None` and
+`groups: frozenset[str] | None = None`, appended after `service`, `repr=False` (ruling https://github.com/wailuen/a2a-sdk/issues/288#issuecomment-7251541276).
+They come from the validated ID token at sign-in and travel through the consent ticket, the auth code
+and the access and refresh records (kept through refresh, rotation and the GH-282 grace sibling). A new
+sign-in mints a new token family with the new values; earlier families keep the values from their own
+sign-in until they expire or are revoked. Families minted under IdP sign-in keep their values until
+expiry or revocation even if IdP sign-in is later turned off. A user whose roles or groups changed must reconnect the connector (sign in again) to pick up the new values; revoke their sessions to remove access at once. Fixed at sign-in, so a role removed in
+the IdP works until the family expires or the user is revoked; to remove a role at once, revoke the
+user's sessions (`DELETE /admin/api/oauth/identities/{user}`). `None` means unknown or not signed in (API-key, service-key, bootstrap, identities
+minted without IdP sign-in; a missing or non-list claim; a groups overage, never an empty set). Caps: entries must be
+`str` of at most 256 chars (longer values are dropped, never cut), at most 256 entries, and at most
+8 KiB as JSON per set; a set over a cap is `None`. A persisted field that is malformed is read as
+`None` (fail closed). Sign-in checks (`required_role`, `required_group`) still read the raw claims and
+are unchanged.
 
 ### D6 — No IdP refresh token; bounded SDK session when sign-in is on (PLANNER default)
 

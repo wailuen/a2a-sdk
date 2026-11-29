@@ -59,6 +59,7 @@ surfaces never mix catalogs, and the standard catalog stays frozen:
 
 ```python
 from typing import ClassVar
+from agent_sdk import safe_cell_text
 from agent_sdk.models.content_types import ContentModel, register_content_type
 
 @register_content_type
@@ -72,8 +73,10 @@ class ClimateRiskReport(ContentModel):
 
     # Implement _body_text(), NOT to_plain_text(). to_plain_text() is concrete
     # on ContentModel and is what appends the `metadata` suffix (below).
+    # `headline` is untrusted text, so it goes through safe_cell_text (see
+    # "Delimiter safety" below).
     def _body_text(self) -> str:
-        return f"{self.headline} (risk score {self.score})"
+        return f"{safe_cell_text(self.headline)} (risk score {self.score})"
 ```
 
 `register_content_type` validates: `ContentModel` subclass, `data_type` +
@@ -105,7 +108,7 @@ raises is a JSON-RPC -32603 on MCP, as for any other card. `MarketBriefing` and 
 subclasses are the exception: A2A and AG-UI keep its field dict. Ruling:
 https://github.com/wailuen/a2a-sdk/issues/281#issuecomment-7232996844
 
-Keep a `wire()` override inside the class's field schema. MCP advertises the tool's `outputSchema` from the class fields (`model_json_schema()`), not from `wire()`, so an override that renames, drops or retypes keys makes `structuredContent` disagree with the schema Claude.ai was given. Rounding a number or appending to `metadata.caveats` stays inside the schema; changing keys does not.
+Keep a `wire()` override inside the class's field schema. MCP advertises the tool's `outputSchema` (under the default `full`) from the class fields (`model_json_schema()`), not from `wire()`, so an override that renames, drops or retypes keys makes `structuredContent` disagree with the schema Claude.ai was given. Rounding a number or appending to `metadata.caveats` stays inside the schema; changing keys does not.
 
 ### How the model is taught your card's fields (GH-171)
 

@@ -16,6 +16,7 @@ from datetime import date, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..auth.identity import Identity
 from ..common.json_strict import dumps_strict
 from ..common.redact import _SECRET_KEY
 from ..common.schema import flatten_schema
@@ -25,6 +26,7 @@ __all__ = [
     "CallState",
     "ElicitationCancelled",
     "ElicitationDisconnected",
+    "ElicitationReply",
     "PendingTable",
     "convert_schema",
     "validate_content",
@@ -216,13 +218,22 @@ def validate_content(requested: dict[str, Any], content: Any) -> bool:
     return all(_valid_value(props[k], v) for k, v in content.items())
 
 
+@dataclass(frozen=True)
+class ElicitationReply:
+    """The winning reply message plus the identity of the POST that carried it
+    (GH-288: the resume re-check reads this identity, never the parked call's)."""
+
+    message: dict[str, Any]
+    identity: Identity
+
+
 @dataclass
 class _Entry:
     owner: str
     session_id: str
     call_id: str
     rpc_id: Any
-    future: "asyncio.Future[dict[str, Any]]"
+    future: "asyncio.Future[ElicitationReply]"
 
 
 class PendingTable:
@@ -244,24 +255,31 @@ class PendingTable:
 
     def add(
         self, request_id: str, owner: str, session_id: str, call_id: str, rpc_id: Any = None
-    ) -> "asyncio.Future[dict[str, Any]] | None":
+    ) -> "asyncio.Future[ElicitationReply] | None":
         if request_id in self._entries:
             return None
         if sum(1 for e in self._entries.values() if e.session_id == session_id) >= MAX_PENDING_PER_SESSION:
             return None
-        future: "asyncio.Future[dict[str, Any]]" = asyncio.get_running_loop().create_future()
+        future: "asyncio.Future[ElicitationReply]" = asyncio.get_running_loop().create_future()
         future.add_done_callback(lambda f: f.cancelled() or f.exception())
         self._entries[request_id] = _Entry(owner, session_id, call_id, rpc_id, future)
         return future
 
-    def resolve(self, request_id: Any, owner: str, session_id: str, message: dict[str, Any]) -> bool:
+    def resolve(
+        self,
+        request_id: Any,
+        owner: str,
+        session_id: str,
+        message: dict[str, Any],
+        identity: Identity,
+    ) -> bool:
         entry = self._entries.get(request_id) if isinstance(request_id, str) else None
         if entry is None or entry.owner != owner or entry.session_id != session_id:
             return False
         del self._entries[request_id]
         if entry.future.done():
             return False
-        entry.future.set_result(message)
+        entry.future.set_result(ElicitationReply(message, identity))
         return True
 
     def fail(self, request_id: str, exc: Exception) -> None:

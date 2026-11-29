@@ -43,8 +43,9 @@ from typing import (
 logger = logging.getLogger(__name__)
 
 from pydantic import BaseModel, ValidationError
-from pydantic_core import core_schema, to_jsonable_python
+from pydantic_core import to_jsonable_python
 
+from ..auth.context import current_identity
 from ..common.redact import frame_locations
 from ..common.redact import safe_line_text
 from ..common.redact import sanitize_text
@@ -67,11 +68,15 @@ from .events import (
 )
 from .model_client import ModelClient
 from .registry import (
+    _BUILTIN_ERROR_CODES,
+    TOOL_ACCESS_REFUSAL,
     UNKNOWN_ARGUMENT_ERROR_TYPE,
+    ToolAccessDenied,
     ToolEntry,
     ToolInputValidationError,
     ToolRegistry,
     ToolTerminalResult,
+    enforce_tool_access,
 )
 from .reuse import (
     RESOLVED_MARKER_KEY,
@@ -314,10 +319,11 @@ def fold_result_content(result: Any) -> dict[str, Any]:
         if isinstance(result, _Wire) and type(result).wire is not _Wire.wire:
             try:
                 dump = to_jsonable_python(result.wire())
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "wire() failed for %s; folding transcript dump", type(result).__name__
                 )
+                logger.warning("wire() raised %s", type(exc).__name__)
                 dump = None
         if not isinstance(dump, dict):
             dump = result.model_dump(
@@ -1067,12 +1073,14 @@ def append_assistant_turn(messages: list[dict[str, Any]], content: list[dict[str
     messages.append({"role": "assistant", "content": content})
 
 
-# Fixed human strings keyed by Pydantic error ``type`` code. SI-2: we never
-# interpolate ``e['msg']`` or ``e['input']`` because both can embed the raw
-# rejected value verbatim — e.g. a custom ``@field_validator`` that raises
+# Fixed human strings keyed by Pydantic error ``type`` code. SI-2: loc plus a
+# type-derived phrase; e['msg'] is read only for an allow-listed,
+# ctx-free, brace-free, literal-template type, then cleaned by safe_line_text
+# and replaced by the generic phrase if over 200 chars; e['input'] is never read. Both can embed the raw
+# rejected value verbatim, e.g. a custom ``@field_validator`` that raises
 # ``ValueError(f"... {v!r}")`` produces a ``value_error``/``assertion_error``
-# whose ``msg`` echoes the secret. The model and logs only ever see loc + a
-# type-derived phrase built here.
+# whose ``msg`` echoes the secret, so the model and logs see only ``loc`` plus
+# a type-derived phrase built here, except for the one allow-listed case above.
 _VALIDATION_TYPE_PHRASES: dict[str, str] = {
     "missing": "required field is missing",
     "int_parsing": "expected an integer",
@@ -1276,13 +1284,27 @@ def _unknown_argument_loc(loc: tuple[Any, ...]) -> str:
 
 _UNKNOWN_TYPE_PHRASE = "input failed validation"
 
-_BUILTIN_ERROR_CODES: frozenset[str] = frozenset(
-    get_args(core_schema.ErrorType)
-) | {UNKNOWN_ARGUMENT_ERROR_TYPE}
+_MAX_ALLOWED_TEMPLATE_LEN = 200
 
 
-def _validation_phrase(e: Any, declared: Any = None) -> str:
+def _allowed_template_text(e: Any) -> str | None:
+    if e.get("ctx"):
+        return None
+    msg = e.get("msg")
+    if not isinstance(msg, str) or "{" in msg or "}" in msg or len(msg) > _MAX_ALLOWED_TEMPLATE_LEN:
+        return None
+    return safe_line_text(msg) or None
+
+
+def _validation_phrase(
+    e: Any, declared: Any = None, input_error_types: frozenset[str] = frozenset()
+) -> str:
     err_type = e["type"]
+    if err_type in input_error_types:
+        template = _allowed_template_text(e)
+        if template is not None:
+            return template
+        return _UNKNOWN_TYPE_PHRASE
     if err_type in ("literal_error", "enum") and declared is not None:
         allowed = _allowed_values_phrase(declared)
         if allowed is not None:
@@ -1307,16 +1329,24 @@ def safe_validation_message(
     tool_name: str,
     exc: ValidationError,
     input_model: type[BaseModel] | None = None,
+    *,
+    input_error_types: frozenset[str] = frozenset(),
 ) -> str:
-    """Build a tool-input error string from loc + type only (SI-2).
+    """Build a tool-input error string from ``loc`` plus a type-derived phrase (SI-2).
 
-    Never includes ``e['msg']`` or ``e['input']`` — both can leak the raw
-    rejected value. ``loc`` is walked against ``input_model`` so that only
+    ``e['msg']`` is read only for a code in ``input_error_types`` (see below)
+    and ``e['input']`` is not read at all; both can leak the raw rejected value.
+    ``loc`` is walked against ``input_model`` so that only
     schema-declared field names (and list indices) are echoed; user-supplied
     dict keys and ``extra_forbidden`` field names are redacted (see
     ``_redact_loc``). A type code outside ``_VALIDATION_TYPE_PHRASES`` renders
     a fixed generic phrase; a pydantic built-in code renders the bare code (a
-    custom code can be built from input). A ``value_error`` raised as a ``SafeValueError`` renders its
+    custom code can be built from input). A custom code listed in the tool's
+    ``input_error_types`` renders its template text (``e['msg']``, cleaned by
+    ``safe_line_text``) only when the error has no ctx and the text is
+    brace-free and at most 200 chars; otherwise the generic phrase. Every other
+    code renders as above. The author owns the rule that a listed template is a
+    string literal (an interpolated one cannot be detected). A ``value_error`` raised as a ``SafeValueError`` renders its
     class-level ``message`` hint (GH-230), cleaned by ``safe_line_text`` (control and
     format/bidi characters dropped, length capped); a hint that cleans to nothing
     falls back to the generic phrase, and ``SafeValueError`` refuses such a hint
@@ -1328,7 +1358,7 @@ def safe_validation_message(
             parts.append(f"{_unknown_argument_loc(e['loc'])} — {_validation_phrase(e)}")
             continue
         loc_text, declared = _walk_loc(tuple(e["loc"]), e["type"], input_model)
-        parts.append(f"{loc_text} — {_validation_phrase(e, declared)}")
+        parts.append(f"{loc_text} — {_validation_phrase(e, declared, input_error_types)}")
     fields = "; ".join(parts)
     return f"tool '{tool_name}' input invalid: {fields}"
 
@@ -1646,6 +1676,29 @@ async def run_loop(
                 )
                 continue
 
+            # GH-288: access check first, ahead of reuse resolution and the
+            # cache lookup, so a refused caller sees the same fixed text as on
+            # MCP and a cached result of a gated tool is never returned to a
+            # caller who fails the gate now; covers invoke_gen/invoke, which
+            # bypass invoke_any.
+            try:
+                enforce_tool_access(entry.decl, current_identity())
+            except ToolAccessDenied:
+                yield ToolResultEvent(
+                    tool_call_id=tc.tool_call_id, tool_name=tc.name, ok=False,
+                    error=TOOL_ACCESS_REFUSAL,
+                )
+                result_blocks.append(
+                    {
+                        "toolResult": {
+                            "toolUseId": tc.tool_call_id,
+                            "content": [{"text": TOOL_ACCESS_REFUSAL}],
+                            "status": "error",
+                        }
+                    }
+                )
+                continue
+
             # GH-148: substitute $ref:<kind>/$ref:<kind>:<label> tokens and
             # reject a raw value that contradicts an already-resolved value
             # of that kind — before cache_key/invocation so a mismatched
@@ -1799,7 +1852,10 @@ async def run_loop(
                     # IS actually an input-shape defect, unlike a bare
                     # ValidationError (falls to the generic branch below).
                     ok, error = False, safe_validation_message(
-                        exc.tool_name, exc.validation_error, entry.decl.input_model
+                        exc.tool_name,
+                        exc.validation_error,
+                        entry.decl.input_model,
+                        input_error_types=entry.decl.input_error_types,
                     )
                 except Exception as exc:
                     # RT-001 (amended LRN-044 Check): the class name is an
@@ -1846,11 +1902,17 @@ async def run_loop(
                     # model_validate try — never by the tool body — so this
                     # IS actually an input-shape defect, unlike a bare
                     # ValidationError (falls to the generic branch below).
-                    # loc + type only — e['msg']/e['input'] can leak input
-                    # (SI-2). loc walked against input_model so user dict
-                    # keys / extra field names are redacted, not echoed.
+                    # loc plus a type-derived phrase; e['msg'] is read
+                    # only for an allow-listed, ctx-free, brace-free,
+                    # literal-template type, then cleaned by safe_line_text and
+                    # replaced by the generic phrase if over 200 chars; e['input'] is never read. loc is
+                    # walked against input_model so user dict keys / extra
+                    # field names are redacted, not echoed.
                     ok, error = False, safe_validation_message(
-                        exc.tool_name, exc.validation_error, entry.decl.input_model
+                        exc.tool_name,
+                        exc.validation_error,
+                        entry.decl.input_model,
+                        input_error_types=entry.decl.input_error_types,
                     )
                 except Exception as exc:
                     # RT-001 (amended LRN-044 Check): the class name is an
@@ -1901,32 +1963,37 @@ async def run_loop(
                         deadline.resume()
                     if interrupted.resume_handler is not None:
                         try:
-                            result = await asyncio.wait_for(
-                                interrupted.resume_handler(resume_value), timeout=timeout
-                            )
-                        except AgentError as err:
-                            ok, error = False, err.message
-                        except asyncio.TimeoutError:
-                            ok, error = False, f"tool '{tc.name}' timed out after resume"
-                        except Exception as exc:
-                            # RT-004: resume_handler never goes through
-                            # ToolEntry.invoke's model_validate, so a
-                            # ValidationError here can only be a body-level
-                            # defect — it belongs in the generic branch, not
-                            # mislabeled against entry.decl.input_model (which
-                            # describes the tool's ORIGINAL arguments, not
-                            # resume_value).
-                            # RT-001 (amended LRN-044 Check): the class name
-                            # is an operator-facing diagnostic — log it, never
-                            # interpolate it into the WIRE-facing error (SI-2,
-                            # matches bedrock.py's RT-006 / runner.py's RT-002
-                            # precedent). Never str(exc) either, which can
-                            # carry credentials or user payloads.
-                            logger.error(
-                                "tool call failed after resume tool=%s error_type=%s frames=%s",
-                                tc.name, type(exc).__name__, frame_locations(exc),
-                            )
-                            ok, error = False, f"tool '{tc.name}' failed after resume"
+                            enforce_tool_access(entry.decl, current_identity())
+                        except ToolAccessDenied:
+                            ok, error = False, TOOL_ACCESS_REFUSAL
+                        else:
+                            try:
+                                result = await asyncio.wait_for(
+                                    interrupted.resume_handler(resume_value), timeout=timeout
+                                )
+                            except AgentError as err:
+                                ok, error = False, err.message
+                            except asyncio.TimeoutError:
+                                ok, error = False, f"tool '{tc.name}' timed out after resume"
+                            except Exception as exc:
+                                # RT-004: resume_handler never goes through
+                                # ToolEntry.invoke's model_validate, so a
+                                # ValidationError here can only be a body-level
+                                # defect — it belongs in the generic branch, not
+                                # mislabeled against entry.decl.input_model (which
+                                # describes the tool's ORIGINAL arguments, not
+                                # resume_value).
+                                # RT-001 (amended LRN-044 Check): the class name
+                                # is an operator-facing diagnostic — log it, never
+                                # interpolate it into the WIRE-facing error (SI-2,
+                                # matches bedrock.py's RT-006 / runner.py's RT-002
+                                # precedent). Never str(exc) either, which can
+                                # carry credentials or user payloads.
+                                logger.error(
+                                    "tool call failed after resume tool=%s error_type=%s frames=%s",
+                                    tc.name, type(exc).__name__, frame_locations(exc),
+                                )
+                                ok, error = False, f"tool '{tc.name}' failed after resume"
                     else:
                         result = {"interrupt": interrupted.reason, "user_response": resume_value}
 

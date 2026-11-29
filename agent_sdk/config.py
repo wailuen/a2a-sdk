@@ -289,6 +289,14 @@ class BaseAgentSettings(BaseSettings):
         default="standard", alias="AGENT_SDK_MCP_SCHEMA_MODE"
     )
 
+    # GH-287: "omit" leaves outputSchema out of every MCP tools/list entry
+    # (smaller listings when many tools share a content type). tools/call is
+    # unchanged: structuredContent still follows `emits`. Any other value
+    # fails at settings construction.
+    mcp_output_schema: Literal["full", "omit"] = Field(
+        default="full", alias="AGENT_SDK_MCP_OUTPUT_SCHEMA"
+    )
+
     # GH-201: per-identity cap on live POST /mcp sessions. Keyed like
     # max_mcp_streams_per_identity above, and for the same reason: org-wide
     # OAuth clients and shared API keys put a whole org on one identity key,

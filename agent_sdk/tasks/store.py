@@ -122,6 +122,13 @@ class TaskRecord:
     # runtime-only. A resume checks its modes against this, never its header.
     a2ui_opted_in: bool = False
 
+    def set_submit_state(self, accepted_output_modes: list[str] | None, a2ui_opted_in: bool) -> None:
+        """LRN-543: the one owner of the runtime-only state captured when a task
+        is submitted. Called on the record ``TaskStore.create`` just returned;
+        a resume never calls it (modes ride in ``ResumeEnvelope``)."""
+        self.accepted_output_modes = list(accepted_output_modes) if accepted_output_modes else None
+        self.a2ui_opted_in = a2ui_opted_in
+
 
 class TaskStore(abc.ABC):
     """Abstract task lifecycle store (C-005).

@@ -105,10 +105,28 @@ Off by default (`AGENT_SDK_OAUTH_IDP=none`). With `oidc`:
 - The client secret lives in the credential store under `__oauth_idp__` only.
 - **Per-source flow limit:** each client IP (same derivation as the unauthenticated rate limit, so `AGENT_SDK_TRUSTED_PROXIES` applies; an IPv6 address counts as its /64) may hold at most 50 in-flight sign-ins in a 1,000-entry table. No source can push out another source's sign-ins. What a caller sees: (a) a source at its 50 limit replaces its own oldest sign-in, with no error; that oldest sign-in just stops working ("sign-in link is invalid or has expired"). (b) When the table is full, a source already holding sign-ins also replaces its own oldest; a source holding none is refused, and the client gets an `error=temporarily_unavailable` redirect (generic, nothing echoed but the client's own `state`). (c) Past the unauthenticated rate limit the caller gets the usual 429. Residual risk: about 20 IPs (or IPv6 /64s) holding 50 sign-ins each can keep the table full and block new sign-ins for the whole tenant until their sign-ins expire (10 minutes). The per-IP rate limit is the only bound on that.
 - **Removal lag:** the SDK keeps no IdP token. A person removed in Entra keeps access until their token family expires, at most `AGENT_SDK_OAUTH_IDP_SESSION_HOURS` (default 720 hours, 30 days). Lower it for faster cut-off.
+- **Roles and groups (GH-288):** the `roles` and `groups` claims from the ID token are kept on the signed-in identity (`Identity.roles`, `Identity.groups`) and never printed, logged or returned. A claim that is missing, not a list, over 256 entries, or a groups overage is recorded as unknown (`None`); a set over 8 KiB as JSON is recorded as unknown too; entries that are not strings or are over 256 characters are dropped. Sign-in checks (`AGENT_SDK_OAUTH_IDP_REQUIRED_ROLE` and `_REQUIRED_GROUP`) are unchanged. The values are stored with the token record, and a stored value that is malformed is read as unknown. Roles and groups are fixed at sign-in: a role removed in the IdP still passes the `require_role=` / `require_group=` gate until the token family expires (up to `AGENT_SDK_OAUTH_IDP_SESSION_HOURS`, default 720 hours) or the operator revokes the user (`DELETE /admin/api/oauth/identities/{user}`). A new sign-in mints a new token family with the new values; earlier families (for example on other devices) keep the values from their own sign-in until they expire or are revoked. To remove a role at once, revoke that user's sessions with the same `DELETE` call. A user whose roles or groups changed must reconnect the connector (sign in again) to pick up the new values; revoke their sessions to remove access at once. Lower `SESSION_HOURS` for a faster cut-off. Ruling: https://github.com/wailuen/a2a-sdk/issues/288#issuecomment-7251541276
 - `AGENT_SDK_OAUTH_IDP_DISABLE_API_KEYS=true` rejects non-admin API keys on A2A, AG-UI and `/mcp`. Admin keys and service keys still work on those routes. A service key (`POST /admin/api/keys` with `service: true`, mutually exclusive with `admin`) is for automated runs: it is refused on `/admin/*`, key management and credentials, like a normal user key. The bootstrap token only mints admin keys. Admin keys open everything, so protect them.
 - **Who may sign in (fail-closed):** the SDK cannot see whether an Entra tenant requires assignment ("Assignment required"), so without a claim check every member and guest of the tenant could sign in. Boot therefore refuses `oidc` for every issuer, Entra included, unless `AGENT_SDK_OAUTH_IDP_REQUIRED_ROLE` / `_REQUIRED_GROUP` is set, OR you set the explicit opt-out `AGENT_SDK_OAUTH_IDP_ALLOW_ALL_ISSUER_USERS=true`. The opt-out admits every account the issuer signs in and logs one WARNING at boot. It is valid only with `AGENT_SDK_OAUTH_IDP=oidc` (boot refuses it otherwise). The Microsoft personal-account tenant `9188040d-6c67-4c5b-b112-36a304b66dad` is still refused. Ruling: GH-161 (ADR a003 D14, supersedes the D13 Entra exemption).
 - Cannot combine with `AGENT_SDK_OAUTH_ONE_TIME_CONSENT=true` (boot refuses).
 - A user clicking Allow is recorded as `user_consented_at`, never as admin approval (`consented`). Switching sign-in back off with one-time consent on therefore never auto-approves a client that only a directory user allowed; the admin-key page is shown again.
+
+## Tool access gate (`require_role=` / `require_group=`)
+- Set on `@tools.tool(...)`. Fail-closed: a call passes only for a signed-in user (`Identity.user` set) with known `roles` / `groups` that contain the required value. API keys (admin keys included), service keys, the bootstrap token, no identity, and `roles` / `groups` of `None` (unknown, groups overage) are always refused.
+- One shared check runs inside `ToolEntry.invoke_any` (MCP `tools/call`, admin try) and once per tool call in the agent loop (A2A, AG-UI), before the result cache lookup, so a cached result is never handed to a caller who fails the check now.
+- Resume re-check: a paused call is checked again against the caller who resumes. A2A and AG-UI use the identity re-bound by the resume request. MCP elicitation carries the reply POST's identity in the pending future, so a later sign-in with fewer roles is refused before `resume_handler` runs. A losing or ignored reply changes nothing.
+- The commitments executor refuses a gated tool from its declaration alone, before `fire_auth` and without reading the ambient identity; the commitment is marked failed with `no_user`.
+- The admin try console cannot run a gated tool: its callers are API keys, which are always refused. Admin keys open everything else, but not a gated tool.
+- The refusal text is the fixed `You do not have access to this tool.`; logs name the tool and the reason class only (SI-2).
+- Ruling: https://github.com/wailuen/a2a-sdk/issues/288#issuecomment-7251541276
+
+## MCP credential note by caller
+
+The MCP `initialize.instructions` credential note depends on the caller's identity kind (GH-286, ruling https://github.com/wailuen/a2a-sdk/issues/286#issuecomment-7248176960).
+
+- `api_key` callers (service keys included) and `bootstrap` callers get the full note: source names, field names and the `X-Agent-Credentials` header.
+- Every other caller (`oauth`, which includes Claude.ai connector users, an unbound identity or any other kind) gets one fixed sentence: "If a tool reports a configuration or authentication error, the credential is unavailable — ask the user to configure it rather than retrying." No source, field or header name appears.
+- `POST /mcp` and legacy `/mcp/messages` choose the note from the same identity. With no credential fields there is no note for anyone. The agent's own `mcp_instructions` is always appended unchanged. The A2A agent card extension is unchanged.
 
 ## Credential store
 
@@ -129,6 +147,28 @@ The SDK strips the query string from every `/oauth/` path in uvicorn's access
 log only (the IdP callback URL carries `code` and `state`). Reverse proxy and
 ingress logs are not covered: scrub them there, or run uvicorn with
 `--no-access-log`.
+
+## MCP Apps pages (`ui=`)
+
+A page is shown to every MCP client, so it is treated as public.
+
+- CSP origins are `https` only (`wss` also in `connect_domains`). No wildcard, userinfo, path, query, fragment, `;`, `,`, quote or whitespace. At most 20 per list. Each host is listed in full.
+- CSP is declared on the resource, not the tool.
+- `build_app()` reads the page once and refuses to boot when it is missing, empty, not UTF-8, over 1 MiB, or not an HTML document. A leading UTF-8 byte-order mark is removed, and the page is served without it.
+- The `ui://` URI needs a real host (no userinfo, no port) and no whitespace or control, format or other invisible Unicode characters. CSP hosts must be made of valid DNS labels (so `localhost` and an IPv4 address also pass); a port, if given, is 1 to 65535. Each origin is rebuilt from its parsed parts, so `https://A.com:0443`, `https://a.com:443` and `https://a.com` count as one (the default port 443 is dropped). Hosts must be plain ASCII.
+- Credential scan: boot fails if the page contains the value of any SecretStr settings field or SecretStr `artifact_vars` value. Plain-string `artifact_vars` values are not scanned. The error names the field, never the value.
+- `resources/read` for an unknown URI returns -32002 `resource not found` and never repeats the URI.
+- No new route. `resources/*` runs through the `/mcp` auth and session checks.
+
+## Tool input errors
+
+A rejected tool input is shown as the field path plus a fixed phrase chosen
+by the error type. The SDK never adds the input value itself; an author who builds the template from input (an f-string) owns that risk. A tool may list a custom
+error code in `input_error_types`; then its template text shows, but only if
+the error has no context values, the template has no `{` or `}`, and it is at
+most 200 characters (cleaned by `safe_line_text`). An allow-listed template
+must be a string literal. The SDK cannot detect an interpolated one (an
+f-string leaves no braces), so the tool author owns that risk.
 
 ## Rate limiting and proxies
 

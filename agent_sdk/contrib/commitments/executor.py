@@ -39,7 +39,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
-from ...agent.registry import ToolInputValidationError
+from ...agent.registry import ToolAccessDenied, ToolInputValidationError
 from ...common.redact import frame_locations
 from ...models.errors import AgentError
 from .backend import CommitmentBackend
@@ -130,6 +130,22 @@ class CommitmentExecutor:
                 "commitment %s: tool %r not registered", commitment.id, commitment.tool
             )
             return
+        # getattr on every hop: the registry is duck-typed; a stand-in entry or
+        # decl without the gate fields is ungated.
+        decl = getattr(entry, "decl", None)
+        if (
+            getattr(decl, "require_role", None) is not None
+            or getattr(decl, "require_group", None) is not None
+        ):
+            # GH-288: a committed call has no signed-in user (fire_auth binds
+            # credentials, not an Identity), so a gated tool is always refused.
+            # Decided from the decl, never the ambient identity, and before
+            # fire_auth is entered.
+            self._store.mark_failed(commitment.id, "no_user")
+            logger.warning(
+                "commitment %s refused tool=%s reason=no_user", commitment.id, commitment.tool
+            )
+            return
         try:
             # RT-002/LRN-116: invoke_any() branches on decl.is_generator so a
             # committed Tier-1 long_running=True async-generator tool is
@@ -144,6 +160,15 @@ class CommitmentExecutor:
             # Shutdown mid-fire: leave the row 'firing' for the reaper. Do NOT
             # mark fired/failed and do NOT re-run — at-most-once for side effects.
             raise
+        except ToolAccessDenied as denied:
+            self._store.mark_failed(commitment.id, denied.reason)
+            logger.warning(
+                "commitment %s refused tool=%s reason=%s",
+                commitment.id,
+                commitment.tool,
+                denied.reason,
+            )
+            return
         except AgentError as exc:
             self._store.mark_failed(commitment.id, exc.category.value)
             logger.error(

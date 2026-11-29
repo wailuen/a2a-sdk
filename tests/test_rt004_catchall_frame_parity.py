@@ -17,6 +17,7 @@ import gc
 import logging
 from collections.abc import AsyncGenerator
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -198,6 +199,9 @@ async def test_loop_resume_handler_catchall_logs_frame_locations(sdk_caplog) -> 
 
 
 class _Rt004CommitmentEntry:
+    # Stand-in decl kept for realism; the executor reads the gate fields with getattr, so the decl is optional (GH-288).
+    decl = SimpleNamespace(require_role=None, require_group=None)
+
     async def invoke_any(self, args: dict, adapters: dict) -> Any:
         raise RuntimeError("boom")
 

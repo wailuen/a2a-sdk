@@ -164,6 +164,13 @@ never `RUN_ERROR`.
 
 ## MCP (2025-11-25, 2025-06-18, 2025-03-26; Streamable HTTP at `/mcp`)
 
+- MCP Apps (GH-285): only when a Tier 1 tool declares `ui=`. `initialize`
+  adds the capability `resources: {"listChanged": false}`. New methods:
+  `resources/list` (paged like `tools/list`), `resources/read` (miss is -32002
+  `resource not found`) and `resources/templates/list` (always empty). Without
+  a page all three are -32601. `tools/list` adds `_meta.ui.resourceUri` and
+  `_meta["ui/resourceUri"]` to that tool; resources carry `_meta.ui` (`csp`,
+  `prefersBorder`, `domain`) with mime type `text/html;profile=mcp-app`.
 - Auth: OAuth 2.1 (Claude.ai connector flow) or API key; unauthenticated →
   401 with a `WWW-Authenticate` pointer to the protected-resource
   metadata. Discovery: both PRM variants + AS metadata, S256 PKCE only.
@@ -194,7 +201,8 @@ never `RUN_ERROR`.
   tool with an `outputSchema` MUST return conforming `structuredContent`. This
   keeps parity with the A2A/AG-UI fold of a void result.
 - `tools/list` exposes **Tier 1 tools only**; `emits` becomes
-  `outputSchema` and results carry `structuredContent`.
+  `outputSchema` (unless `AGENT_SDK_MCP_OUTPUT_SCHEMA=omit`, which leaves
+  `outputSchema` out; results still carry `structuredContent`).
 - Setting `AGENT_SDK_MCP_SCHEMA_MODE=strict` flattens `tools/list` schemas (inlined `$defs`, `anyOf` with null collapsed at property positions only, so list items and dict values keep `null`; no `default: null`; a recursive model keeps its `$ref`/`$defs`; `null` is also dropped from an `anyOf` of three or more members at property positions, with the same required and keep-null rules as the two-member case, while top-level unions stay intact). It applies to `inputSchema` and `outputSchema`, including the `emits` tuple `anyOf`, and `tools/list` only. Default `standard` is unchanged.
 - Skills (opt-in, GH-205): `Agent(mcp_skills="tool")` adds the read-only
   `load_skill` tool to `tools/list` / `tools/call`;
@@ -228,10 +236,11 @@ never `RUN_ERROR`.
   `{"interrupt": <reason>, "user_response": <content>}` (reason sanitized,
   `isError` false; over 8192 characters it is a fixed `isError` instead, never
   cut). A tool that declares `emits` and has no `resume_handler` gets a fixed
-  `isError` (`The user's answer cannot be returned for this tool.`): its
-  `outputSchema` would need typed `structuredContent`, and user-typed content
-  never becomes typed output without passing through tool code. If the handler
-  raises a second `ToolInterrupt`, the reply is the first interrupt's `isError`.
+  `isError` (`The user's answer cannot be returned for this tool.`): it
+  declares `emits`, so its result must be typed `structuredContent`, and
+  user-typed content never becomes typed output without passing through tool
+  code. If the handler raises a second `ToolInterrupt`, the reply is the
+  first interrupt's `isError`.
   `decline`, `cancel`, an error response, invalid content, a timeout or a
   deleted session each end with a fixed `isError`. A client may also send
   `notifications/cancelled` with the `requestId` of the waiting `tools/call`

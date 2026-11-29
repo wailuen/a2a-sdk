@@ -37,7 +37,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pydantic import BaseModel
 
 from ..agent.loop import safe_validation_message
-from ..agent.registry import ToolInputValidationError
+from ..agent.registry import TOOL_ACCESS_REFUSAL, ToolAccessDenied, ToolInputValidationError
 from ..auth.context import bind_identity, unbind_identity
 from ..auth.identity import Identity
 from ..auth.middleware import AuthRuntime, _prm_challenge, require_admin, unauth_rate_limit
@@ -47,6 +47,7 @@ from ..credentials.fields import CredentialField, validate_credential_url
 from ..credentials.store import NS_BEDROCK, NS_MODEL, NS_OAUTH_IDP, RESERVED_NAMESPACES, CredentialStore
 from ..models.errors import AgentError, ErrorCategory
 from ..sources import SourceAdapter
+from .mcp import SUPPORTED_PROTOCOL_VERSIONS
 
 logger = logging.getLogger("agent_sdk.admin")
 
@@ -271,7 +272,10 @@ async def mint_key(request: Request, body: KeyMintRequest) -> dict[str, Any]:
             raise HTTPException(
                 status_code=422, detail="the bootstrap token mints an admin key only"
             )
-        logger.warning("bootstrap-path key mint attempted (label=%r)", body.label)
+        logger.warning(
+            "bootstrap-path key mint attempted (label=%s)",
+            safe_line_text(body.label, max_len=64),
+        )
         if not auth.bootstrap.consume(bootstrap_token):
             logger.warning("bootstrap token rejected (expired, used, or wrong)")
             raise HTTPException(
@@ -603,6 +607,8 @@ async def try_tool(
         # mirroring routes/mcp.py, instead of leaking the raw DeferredResult
         # (and its unawaited handle coroutine) to _safe_result().
         result = await entry.invoke_any(arguments, _adapters(request), timeout=timeout)
+    except ToolAccessDenied:
+        return {"ok": False, "error": {"category": "auth", "message": TOOL_ACCESS_REFUSAL}}
     except AgentError as exc:
         return {"ok": False, "error": exc.public()}
     except ToolInputValidationError as exc:
@@ -611,12 +617,15 @@ async def try_tool(
         # input-shape defect, unlike a bare ValidationError (falls to the
         # generic Exception branch below instead of being mislabeled as
         # "validation").
-        # SI-2: never build the error from raw Pydantic ``e['msg']`` —
+        # SI-2: do not build the error from raw Pydantic ``e['msg']`` —
         # ``include_input=False`` strips only ``input``, NOT ``msg``, and a
         # custom ``@field_validator`` that interpolates the rejected value
         # (e.g. ``raise ValueError(f'bad token {v!r}')``) surfaces that value
         # in ``msg``.  Route through the same SI-2-safe helper the MCP sibling
-        # surface uses (routes/mcp.py), which keeps only loc + type.
+        # surface uses (routes/mcp.py): loc plus a type-derived phrase (SI-2);
+        # e['msg'] is read only for an allow-listed, ctx-free, brace-free,
+        # literal-template type, then cleaned by safe_line_text and replaced by
+        # the generic phrase if over 200 chars; e['input'] is never read.
         # GH-135: this discriminator is raised ONLY by the input-model
         # coercion step, never by the tool body, so a body-raised
         # ValidationError falls through to the generic except-Exception
@@ -626,7 +635,10 @@ async def try_tool(
             "error": {
                 "category": "validation",
                 "message": safe_validation_message(
-                    name, exc.validation_error, entry.decl.input_model
+                    name,
+                    exc.validation_error,
+                    entry.decl.input_model,
+                    input_error_types=entry.decl.input_error_types,
                 ),
             },
         }
@@ -677,7 +689,7 @@ async def selfcheck_info(request: Request) -> dict[str, Any]:
         "version": settings.agent_version,
         "base_url": settings.resolved_base_url,
         "a2a_protocol_version": "0.3.0",
-        "mcp_protocol_version": "2025-06-18",
+        "mcp_protocol_version": SUPPORTED_PROTOCOL_VERSIONS[0],
         # GH-119 follow-up: reflect the resolved allow-list guard_origin()/
         # CorsMiddleware actually enforce (includes the deployment's own
         # resolved-base-URL origin), not just the raw configured list.

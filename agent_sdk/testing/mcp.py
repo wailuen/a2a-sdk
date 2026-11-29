@@ -3,7 +3,7 @@
 PROVISIONAL (``agent_sdk.testing``).  ``McpClient`` speaks the MCP
 Streamable HTTP JSON-RPC subset the gate needs: ``initialize``, paginated
 ``tools/list``, ``tools/call``, and (GH-205) paginated ``prompts/list`` and
-``prompts/get``.  ``McpTestClient`` is an alias of ``McpClient``.  ``run_gate`` checks the tool list, then
+``prompts/get``, and (GH-285) paginated ``resources/list`` and ``resources/read``.  ``McpTestClient`` is an alias of ``McpClient``.  ``run_gate`` checks the tool list, then
 calls each read-only tier-1 tool once with its ``sample=`` arguments.
 
 Security: the bearer is read from ``key_file`` only (there is no key argument,
@@ -154,6 +154,20 @@ class McpClient:
     async def get_prompt(self, name: str) -> dict[str, Any]:
         return await self._rpc("prompts/get", {"name": name})
 
+    async def list_resources(self) -> list[dict[str, Any]]:
+        resources: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(_MAX_PAGES):
+            result = await self._rpc("resources/list", {"cursor": cursor} if cursor else {})
+            resources.extend(result.get("resources") or [])
+            cursor = result.get("nextCursor")
+            if not cursor:
+                return resources
+        raise McpError("mcp resources/list pagination did not end")
+
+    async def read_resource(self, uri: str) -> dict[str, Any]:
+        return await self._rpc("resources/read", {"uri": uri})
+
 
 McpTestClient = McpClient
 
@@ -287,6 +301,10 @@ async def run_gate(
         call = await client.call_tool(name, args)
         result.called.append(name)
         if call.get("isError") is not True:
+            if "structuredContent" in call and not isinstance(t.get("outputSchema"), dict):
+                result.warnings.append(
+                    f"tool {name}: structuredContent returned but tools/list has no outputSchema, not validated"
+                )
             problem = _check_structured(t, call)
             if problem:
                 result.failures.append(f"tool {name}: {problem}")

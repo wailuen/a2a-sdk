@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -22,14 +24,18 @@ from typing import (
     Callable,
     Union,
     cast,
+    get_args,
 )
 
 from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
-from pydantic_core import InitErrorDetails, PydanticCustomError
+from pydantic_core import InitErrorDetails, PydanticCustomError, core_schema
 
 from ..models.errors import AgentError, ErrorCategory
+from ..auth.context import current_identity
+from ..auth.identity import Identity
 from ..sources import SourceAdapter
 from .deferred import DeferredResult
+from .ui_resource import UiResource, validate_ui
 from .reuse import (
     _accepts_field_name_alias,
     RAW_PREFIX,
@@ -307,8 +313,10 @@ class ToolInputValidationError(Exception):
     arguments that were never the problem.
 
     Wraps the original ``pydantic.ValidationError`` (``.validation_error``)
-    so callers can still build a loc+type-only diagnostic via
-    ``safe_validation_message`` (SI-2: never echo the raw rejected value).
+    so callers can still build a diagnostic via ``safe_validation_message``
+    (SI-2: loc plus a type-derived phrase; e['msg'] is read only for an
+    allow-listed, ctx-free, brace-free, literal-template type, then cleaned by
+    safe_line_text and replaced by the generic phrase if over 200 chars; e['input'] is never read).
 
     RT-003 (SI-2): this exception's OWN message is a fixed, non-interpolating
     string — never ``str(validation_error)``. Pydantic renders a
@@ -327,6 +335,26 @@ class ToolInputValidationError(Exception):
 
 
 UNKNOWN_ARGUMENT_ERROR_TYPE = "unknown_argument"
+
+_BUILTIN_ERROR_CODES: frozenset[str] = frozenset(
+    get_args(core_schema.ErrorType)
+) | {UNKNOWN_ARGUMENT_ERROR_TYPE}
+
+_INPUT_ERROR_TYPE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _validate_input_error_types(types: Any) -> frozenset[str]:
+    if not isinstance(types, (set, frozenset)):
+        raise ValueError("input_error_types must be a set of error type codes")
+    for code in types:
+        if not isinstance(code, str) or not _INPUT_ERROR_TYPE_RE.fullmatch(code):
+            raise ValueError(
+                "input_error_types entries must be non-empty strings matching "
+                "^[a-z][a-z0-9_]{0,63}$"
+            )
+        if code in _BUILTIN_ERROR_CODES:
+            raise ValueError("input_error_types must not list a built-in error code")
+    return frozenset(types)
 
 
 def _declared_argument_keys(model: type[BaseModel]) -> frozenset[str]:
@@ -451,8 +479,19 @@ class ToolDecl:
     # GH-207: when set, MCP tools/list uses this as the description; the
     # agent loop and the agent card keep ``description``.
     mcp_description: str | None = None
+    # GH-285: MCP Apps page for this (Tier 1) tool; validated at decoration.
+    ui: UiResource | None = None
+    # GH-286: custom pydantic error codes whose literal, ctx-free, brace-free
+    # template may be shown to the caller by safe_validation_message.
+    input_error_types: frozenset[str] = frozenset()
+    # GH-288: per-tool access gate. None = ungated.
+    # See tool_access_reason() / enforce_tool_access().
+    require_role: str | None = None
+    require_group: str | None = None
 
     def __post_init__(self) -> None:
+        _validate_claim_gate("require_role", self.require_role)
+        _validate_claim_gate("require_group", self.require_group)
         if not self.emits_types:
             self.emits_types = normalize_emits(self.emits)
 
@@ -460,6 +499,69 @@ class ToolDecl:
         """The declared member ``result`` is an instance of (exact type first,
         then declaration order), or None when it matches none."""
         return match_emits_type(self.emits_types, result)
+
+
+TOOL_ACCESS_REFUSAL = "You do not have access to this tool."
+_CLAIM_GATE_MAX = 256
+_CLAIM_GATE_BAD_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+class ToolAccessDenied(Exception):
+    """Raised when the caller fails a tool's require_role / require_group gate.
+
+    Carries only the reason class (never a role or group value, SI-2)."""
+
+    def __init__(self, tool_name: str, reason: str) -> None:
+        super().__init__(TOOL_ACCESS_REFUSAL)
+        self.tool_name = tool_name
+        self.reason = reason
+
+
+def _validate_claim_gate(label: str, value: Any) -> None:
+    if value is None:
+        return
+    ok = (
+        isinstance(value, str)
+        and 0 < len(value) <= _CLAIM_GATE_MAX
+        and not any(
+            c.isspace() or unicodedata.category(c) in _CLAIM_GATE_BAD_CATEGORIES
+            for c in value
+        )
+    )
+    if not ok:
+        raise ValueError(
+            f"{label} must be a non-empty string of at most {_CLAIM_GATE_MAX} "
+            "characters with no whitespace or control characters"
+        )
+
+
+def tool_access_reason(decl: ToolDecl, identity: Identity | None) -> str | None:
+    """GH-288: None when ``identity`` may call the tool, else the reason class
+    (``no_user``, ``unknown_claims``, ``missing_role``, ``missing_group``).
+    Fail closed: a gated tool needs a signed-in user with known claims."""
+    if decl.require_role is None and decl.require_group is None:
+        return None
+    if identity is None or not identity.user:
+        return "no_user"
+    if decl.require_role is not None:
+        if identity.roles is None:
+            return "unknown_claims"
+        if decl.require_role not in identity.roles:
+            return "missing_role"
+    if decl.require_group is not None:
+        if identity.groups is None:
+            return "unknown_claims"
+        if decl.require_group not in identity.groups:
+            return "missing_group"
+    return None
+
+
+def enforce_tool_access(decl: ToolDecl, identity: Identity | None) -> None:
+    """Raise ToolAccessDenied (and log tool + reason class only) on refusal."""
+    reason = tool_access_reason(decl, identity)
+    if reason is not None:
+        logger.warning("tool access refused tool=%s reason=%s", decl.name, reason)
+        raise ToolAccessDenied(decl.name, reason)
 
 
 def match_emits_type(members: tuple[type, ...], result: Any) -> type | None:
@@ -510,7 +612,18 @@ class ToolSet:
         tool_timeout_override: float | None = None,
         allow_extra_args: bool = False,
         mcp_description: str | None = None,
+        ui: UiResource | None = None,
+        input_error_types: set[str] | frozenset[str] | None = None,
+        require_role: str | None = None,
+        require_group: str | None = None,
     ) -> Callable:
+        _validate_claim_gate("require_role", require_role)
+        _validate_claim_gate("require_group", require_group)
+        error_types = _validate_input_error_types(
+            frozenset() if input_error_types is None else input_error_types
+        )
+        if ui is not None:
+            ui = validate_ui(ui, tier=tier)
         if mcp_description is not None:
             if not isinstance(mcp_description, str):
                 raise ValueError("mcp_description must be a string")
@@ -702,6 +815,10 @@ class ToolSet:
                     reuse_field_types=reuse_field_types_for_model(input_model),
                     allow_extra_args=allow_extra_args,
                     mcp_description=mcp_description,
+                    ui=ui,
+                    input_error_types=error_types,
+                    require_role=require_role,
+                    require_group=require_group,
                 )
             )
             return fn
@@ -978,6 +1095,10 @@ class ToolEntry:
         never see the ``TypeError`` ``invoke()`` raises for a generator
         entry.
 
+        GH-288: the tool access check runs first, against ``current_identity()``,
+        and raises ``ToolAccessDenied`` (not an ``AgentError``; fixed text, reason
+        class only) before any body or adapter work.
+
         A caller that DOES have a channel to forward interim events (the live
         agent loop, ``agent/loop.py``) should keep draining ``invoke_gen()``
         directly — this shortcut always discards them.
@@ -1092,6 +1213,7 @@ class ToolEntry:
         ``input_schema(include_reuse_hint=True)`` description got a
         wrong-but-successful result instead of a diagnosable error.
         """
+        enforce_tool_access(self.decl, current_identity())
         if self.decl.reuse_fields:
             for field_name in self.decl.reuse_fields:
                 raw = arguments.get(field_name)
@@ -1153,6 +1275,7 @@ class ToolRegistry:
         registered_adapters: dict[type[SourceAdapter], Any],
     ) -> None:
         self.entries: dict[str, ToolEntry] = {}
+        ui_owner: dict[str, str] = {}
         for ts in toolsets:
             for decl in ts.decls:
                 if len(decl.name) > 64:
@@ -1168,6 +1291,13 @@ class ToolRegistry:
                             f"{cls.__name__} which is not registered "
                             f"(call agent.register_source({cls.__name__}, ...))"
                         )
+                if decl.ui is not None:
+                    if decl.ui.uri in ui_owner:
+                        raise ValueError(
+                            f"tools {ui_owner[decl.ui.uri]!r} and {decl.name!r} declare "
+                            "the same ui uri (one tool, one page)"
+                        )
+                    ui_owner[decl.ui.uri] = decl.name
                 self.entries[decl.name] = ToolEntry(decl=decl)
 
     def get(self, name: str) -> ToolEntry | None:

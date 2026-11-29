@@ -76,7 +76,8 @@ add custom request logic.
 - MCP: `agent_sdk.testing.mcp.McpTestClient` (alias of `McpClient`) takes a
   base URL, a key file and an ASGI transport. It offers `initialize()`,
   paginated `list_tools()`, `call_tool()`, and for `Agent(mcp_skills="prompts")`
-  paginated `list_prompts()` and `get_prompt(name)`. Errors raise `McpError`.
+  paginated `list_prompts()` and `get_prompt(name)`, and for tools that declare
+  `ui=` (GH-285) paginated `list_resources()` and `read_resource(uri)`. Errors raise `McpError`.
 
   `McpClient` offers the newest protocol version in `initialize` and sends the
   negotiated one as `MCP-Protocol-Version` on every later request.

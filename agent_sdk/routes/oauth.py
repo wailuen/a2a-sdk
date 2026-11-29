@@ -862,7 +862,7 @@ async def oauth_idp_callback(request: Request) -> Response:
         return _clear_flow_cookie(_error_redirect(redirect_uri, "access_denied", client_state), name)
     try:
         id_token = await rp.exchange_code(code, flow.code_verifier)
-        user, label = await rp.validate_id_token(id_token, flow.nonce)
+        signin = await rp.validate_id_token_claims(id_token, flow.nonce)
     except IdpDenied:
         logger.info("oauth idp sign-in denied client_id=%s...", cleaned["client_id"][:8])
         return _clear_flow_cookie(_error_redirect(redirect_uri, "access_denied", client_state), name)
@@ -870,9 +870,16 @@ async def oauth_idp_callback(request: Request) -> Response:
         return _clear_flow_cookie(
             _error_redirect(redirect_uri, "temporarily_unavailable", client_state), name
         )
-    ticket = flows.put_consent(flow, user=user, label=label, binding=cookie)
+    ticket = flows.put_consent(
+        flow,
+        user=signin.user,
+        label=signin.label,
+        binding=cookie,
+        roles=signin.roles,
+        groups=signin.groups,
+    )
     return _idp_consent_page(
-        cleaned, label, f"{flow_id}.{ticket}", agent_name=_agent_name(request)
+        cleaned, signin.label, f"{flow_id}.{ticket}", agent_name=_agent_name(request)
     )
 
 
@@ -907,6 +914,8 @@ async def oauth_idp_consent(request: Request) -> Response:
         audience=cleaned["audience"],
         user=found.user,
         label=found.label,
+        roles=found.roles,
+        groups=found.groups,
     )
     query: dict[str, str] = {"code": code}
     if client_state:
@@ -1146,6 +1155,8 @@ async def oauth_token(request: Request) -> JSONResponse:
             audience=meta["audience"],
             label=label if isinstance(label, str) else None,
             user=meta.get("user"),
+            roles=meta.get("roles"),
+            groups=meta.get("groups"),
         )
         logger.info("oauth token issued grant=code client_id=%s...", client_id[:8])
         return _token_success(pair)

@@ -42,7 +42,10 @@ observing the failure) must place `except ToolInputValidationError` above the
 generic `except Exception`, and the two branches have DIFFERENT, fixed
 contracts — conflating them is non-compliant:
 - `except ToolInputValidationError`: report `safe_validation_message()`
-  (loc + type only, schema-walked — SI-2) to the caller as input-invalid.
+  (loc plus a type-derived phrase (SI-2); e['msg'] is read only for an
+  allow-listed, ctx-free, brace-free, literal-template type, then cleaned by
+  safe_line_text and replaced by the generic phrase if over 200 chars; e['input'] is never read; schema-walked)
+  to the caller as input-invalid.
   This is the ONLY branch allowed to describe the failure as the caller's
   fault.
 - `except Exception`: log `type(exc).__name__` AND `frame_locations(exc)`
