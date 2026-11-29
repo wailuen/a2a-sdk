@@ -6,6 +6,12 @@ internals, `contrib/`) may change in minors with notice here.
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-11-29
+
+Commits since v0.28.0: 078a007 fix: w073-w075 GitHub issues GH-285..288.
+
+🟠 Security: GH-288 adds a per-tool role/group gate (fail closed; API, service and bootstrap keys are always refused on gated tools). GH-286 sends OAuth and other non-key callers a short credential note that names no vendor sources or fields.
+
 MCP Apps pages for tools (GH-285), a short credential note for OAuth callers and allow-listed validator messages (GH-286), and an `AGENT_SDK_MCP_OUTPUT_SCHEMA` setting to leave `outputSchema` out of `tools/list` (GH-287). `Identity` now carries the IdP roles and groups from sign-in, and a tool can require a role or group (GH-288).
 
 ### Added
