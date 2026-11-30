@@ -297,6 +297,11 @@ class BaseAgentSettings(BaseSettings):
         default="full", alias="AGENT_SDK_MCP_OUTPUT_SCHEMA"
     )
 
+    # GH-290: "off" boots and checks every ui= page but serves none of them:
+    # no resources capability, no resources/* methods, no _meta.ui on
+    # tools/list. Any other value fails at settings construction.
+    mcp_apps: Literal["on", "off"] = Field(default="on", alias="AGENT_SDK_MCP_APPS")
+
     # GH-201: per-identity cap on live POST /mcp sessions. Keyed like
     # max_mcp_streams_per_identity above, and for the same reason: org-wide
     # OAuth clients and shared API keys put a whole org on one identity key,

@@ -80,7 +80,7 @@ Docstring lists only tools and prompts. docs/testing.md (~L76-79) omits `list_re
 No test builds `mcp_skills='tool'` next to a UI tool, so "load_skill entry carries no _meta" is unguarded.
 - Fix: add a case with `Agent(mcp_skills='tool', skills_dir=...)` plus a UI tool; assert the load_skill entry has no `_meta`.
 
-### RT-015 — `agent_sdk/agent/ui_resource.py:180`
+### RT-015 — `agent_sdk/agent/ui_resource.py:180` (CLOSED by GH-292: `find_secret_field` in `agent_sdk/common/redact.py`, C-123)
 `if secret and secret in text:` — SecretStr scan duplicated here and in the mcp_instructions check in agent_sdk/app.py (~L775-780); not in the component registry.
 - Fix: extract one helper (e.g. `find_secret_field(text, secret_values) -> str | None`) used by both; register it as a component.
 

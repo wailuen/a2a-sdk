@@ -41,7 +41,13 @@ from ..agent.registry import TOOL_ACCESS_REFUSAL, ToolAccessDenied, ToolInputVal
 from ..auth.context import bind_identity, unbind_identity
 from ..auth.identity import Identity
 from ..auth.middleware import AuthRuntime, _prm_challenge, require_admin, unauth_rate_limit
-from ..common.redact import frame_locations, safe_line_text, sanitize_text
+from ..common.redact import (
+    SECRET_SCAN_MIN_LEN,
+    find_secret_field,
+    frame_locations,
+    safe_line_text,
+    sanitize_text,
+)
 from ..credentials import forwarding
 from ..credentials.fields import CredentialField, validate_credential_url
 from ..credentials.store import NS_BEDROCK, NS_MODEL, NS_OAUTH_IDP, RESERVED_NAMESPACES, CredentialStore
@@ -517,6 +523,16 @@ async def set_credential(
     value = body.value.strip()
     if not value:
         raise HTTPException(status_code=400, detail="value must not be empty")
+    if field.secret and field.type != "url" and len(value) >= SECRET_SCAN_MIN_LEN:
+        key = f"{namespace}/{field.name}"
+        for text in getattr(request.app.state, "served_texts", ()):
+            if find_secret_field(text, {key: value}) is not None:
+                logger.warning("credential write refused: %s appears in a served text", key)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"value of {key} appears in a served page or instructions; "
+                    "remove it there first",
+                )
     if field.type == "url":
         try:
             # getaddrinfo blocks — keep it off the event loop

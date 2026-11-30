@@ -157,6 +157,7 @@ async def show_map(inp: MapInput) -> MapResult: ...
 - The CSP belongs to the page, so it is set on `UiResource`, not on the tool.
 - `tools/list` carries `_meta.ui.resourceUri` and `_meta["ui/resourceUri"]`.
 - Keep the text result. Hosts that cannot show the page use it.
+- `AGENT_SDK_MCP_APPS=off` (default `on`) hides every page from MCP clients: no `resources` capability, no `_meta.ui` on `tools/list`, and `resources/*` answer -32601. The pages are still checked at boot. See `docs/deployment.md`.
 
 ## Tiers
 

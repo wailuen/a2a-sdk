@@ -936,6 +936,7 @@ def _handle_tools_list(app: Any, params: dict[str, Any] | None = None) -> dict[s
 
     strict = app.state.settings.mcp_schema_mode == "strict"
     list_output_schema = app.state.settings.mcp_output_schema == "full"
+    page_uris = _ui_resources(app)
     tools: list[dict[str, Any]] = []
     for entry in page_entries:
         if entry is skill_tool:
@@ -953,7 +954,7 @@ def _handle_tools_list(app: Any, params: dict[str, Any] | None = None) -> dict[s
             tool["outputSchema"] = _tool_schema(output_schema, strict)
         if entry.annotations:
             tool["annotations"] = entry.annotations
-        if entry.decl.ui is not None:
+        if entry.decl.ui is not None and entry.decl.ui.uri in page_uris:
             uri = entry.decl.ui.uri
             tool["_meta"] = {"ui": {"resourceUri": uri}, "ui/resourceUri": uri}
         tools.append(tool)

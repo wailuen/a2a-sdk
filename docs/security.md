@@ -143,6 +143,29 @@ logs — ever. `AgentError` messages are generic by convention; the JSON log
 formatter additionally redacts known secret patterns; upstream response
 bodies never reach error text.
 
+Served-text secret scan (GH-292): at `build_app()` the SDK reads the stored
+values of every registered source's declared `secret=True` fields (not `type="url"`,
+not `secret=False`) and of the reserved model, IdP sign-in and Bedrock secret
+fields. It reads the store for this only when `mcp_instructions` is non-empty or
+a Tier 1 tool declares `ui=`. Boot fails if any value of 8 or more characters
+appears in `mcp_instructions` or in a tool's UI page; the error names
+`<namespace>/<field>` only. Shorter values are skipped with a warning that names
+`<namespace>/<field>` only. Undeclared keys in the store (token caches such as
+`msal_token_cache`) and the internal namespaces `__api_keys__`,
+`__oauth_clients__`, `__oauth_refresh__` and `__meta__` are never scanned. The
+plaintext map stays local to `build_app()`; only the served texts are kept on
+`app.state.served_texts`, page texts included even under `AGENT_SDK_MCP_APPS=off`.
+`PUT /admin/api/credentials/{source}/{field}` checks after admin auth: when the
+stripped value of a `secret=True`, non-url field is 8 or more characters and
+appears in a served text, it answers 409 naming `<namespace>/<field>`, and the
+stored value is unchanged. A shorter value is not checked and gets no warning.
+With a store shared by several replicas, a write is checked only against the
+served texts of the replica that receives it (ruling
+https://github.com/wailuen/a2a-sdk/issues/292#issuecomment-7269614318). Values
+sent per call in `X-Agent-Credentials` are not checked. A value written to the
+store directly (not through the admin API) while the app runs is not checked
+until the next boot.
+
 The SDK strips the query string from every `/oauth/` path in uvicorn's access
 log only (the IdP callback URL carries `code` and `state`). Reverse proxy and
 ingress logs are not covered: scrub them there, or run uvicorn with
@@ -156,7 +179,7 @@ A page is shown to every MCP client, so it is treated as public.
 - CSP is declared on the resource, not the tool.
 - `build_app()` reads the page once and refuses to boot when it is missing, empty, not UTF-8, over 1 MiB, or not an HTML document. A leading UTF-8 byte-order mark is removed, and the page is served without it.
 - The `ui://` URI needs a real host (no userinfo, no port) and no whitespace or control, format or other invisible Unicode characters. CSP hosts must be made of valid DNS labels (so `localhost` and an IPv4 address also pass); a port, if given, is 1 to 65535. Each origin is rebuilt from its parsed parts, so `https://A.com:0443`, `https://a.com:443` and `https://a.com` count as one (the default port 443 is dropped). Hosts must be plain ASCII.
-- Credential scan: boot fails if the page contains the value of any SecretStr settings field or SecretStr `artifact_vars` value. Plain-string `artifact_vars` values are not scanned. The error names the field, never the value.
+- Credential scan: boot fails if the page contains the value of any SecretStr settings field or SecretStr `artifact_vars` value. Plain-string `artifact_vars` values are not scanned. It also fails if the page contains the stored value (8 or more characters) of any declared `secret=True`, non-url credential field of a registered source or of the reserved model, IdP and Bedrock forms; the error names `<namespace>/<field>` only. Shorter values are skipped with a warning. See "Served-text secret scan" above. The error names the field, never the value.
 - `resources/read` for an unknown URI returns -32002 `resource not found` and never repeats the URI.
 - No new route. `resources/*` runs through the `/mcp` auth and session checks.
 

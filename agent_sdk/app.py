@@ -39,6 +39,7 @@ from .auth.middleware import AuthRuntime
 from .auth.oauth_tokens import OAuthTokenStore
 from .common.cors import CorsMiddleware
 from .common.limits import RateLimiter
+from .common.redact import SECRET_SCAN_MIN_LEN, find_secret_field
 from .config import BaseAgentSettings, parse_idp_issuer
 from .credentials.fields import CredentialField
 from .credentials.store import NS_BEDROCK, NS_MODEL, NS_OAUTH_IDP, CredentialStore, resolver_for_source, validate_namespace
@@ -482,6 +483,42 @@ class Agent:
             aws_session_token=credential_store.get(NS_BEDROCK, "aws_session_token"),
         )
 
+    def _store_secret_values(self, store: CredentialStore) -> dict[str, str]:
+        """``{"<namespace>/<field>": value}`` for every declared ``secret=True``,
+        non-url field (registered sources plus the reserved model, IdP and
+        Bedrock forms). Undeclared keys the store also holds (token caches,
+        API-key hashes) are never scanned. Reads one ``get`` per declared
+        field rather than ``list_items`` per namespace, because ``list_items``
+        decrypts undeclared rows such as ``msal_token_cache``. Values shorter than
+        ``SECRET_SCAN_MIN_LEN`` are skipped with a warning naming the field only.
+        The map is a local of ``build_app``; it is never stored (SI-4)."""
+        from .routes.admin import _BEDROCK_FIELDS, _MODEL_FIELDS, _OAUTH_IDP_FIELDS
+
+        declared: dict[str, list[CredentialField]] = {
+            reg.adapter_cls.source_name: reg.credentials for reg in self._sources.values()
+        }
+        declared[NS_MODEL] = list(_MODEL_FIELDS)
+        declared[NS_OAUTH_IDP] = list(_OAUTH_IDP_FIELDS)
+        declared[NS_BEDROCK] = list(_BEDROCK_FIELDS)
+        found: dict[str, str] = {}
+        for namespace, fields in declared.items():
+            wanted = {f.name for f in fields if f.secret and f.type != "url"}
+            if not wanted:
+                continue
+            for name in sorted(wanted & set(store.list_fields(namespace))):
+                value = store.get(namespace, name)
+                if value is None:
+                    continue
+                if len(value) < SECRET_SCAN_MIN_LEN:
+                    logger.warning(
+                        "credential %s/%s is shorter than %d characters; "
+                        "not checked against served pages",
+                        namespace, name, SECRET_SCAN_MIN_LEN,
+                    )
+                    continue
+                found[f"{namespace}/{name}"] = value
+        return found
+
     def _build_credential_store(self) -> CredentialStore:
         master_key = (
             self.settings.master_key.get_secret_value()
@@ -772,12 +809,14 @@ class Agent:
             ]
             if isinstance(value, SecretStr)
         }
-        for name, secret in secret_values.items():
-            if secret and secret in mcp_instructions:
-                raise ValueError(
-                    f"mcp_instructions contains the value of secret field {name!r}; "
-                    "remove it (the text is shown to every MCP client)"
-                )
+        if mcp_instructions or any(e.decl.ui is not None for e in registry.tier1()):
+            secret_values.update(self._store_secret_values(credential_store))
+        leaked = find_secret_field(mcp_instructions, secret_values)
+        if leaked is not None:
+            raise ValueError(
+                f"mcp_instructions contains the value of secret field {leaked!r}; "
+                "remove it (the text is shown to every MCP client)"
+            )
         ui_resources: dict[str, ResolvedUi] = {}
         for ui_entry in registry.tier1():
             ui_decl = ui_entry.decl.ui
@@ -790,7 +829,20 @@ class Agent:
                 ui_decl,
                 secret_values,
             )
-            logger.info("mcp ui resource registered uri=%s", ui_decl.uri)
+            if settings.mcp_apps == "on":
+                logger.info("mcp ui resource registered uri=%s", ui_decl.uri)
+        checked_texts = (
+            mcp_instructions,
+            *(res.html_text for res in ui_resources.values()),
+        )
+        if settings.mcp_apps == "off":
+            if ui_resources:
+                logger.info(
+                    "mcp apps pages are disabled (AGENT_SDK_MCP_APPS=off) uris=%s",
+                    sorted(ui_resources),
+                )
+            ui_resources = {}
+        del secret_values
         if len(mcp_instructions) > _MCP_INSTRUCTIONS_MAX_CHARS:
             raise ValueError(
                 f"mcp_instructions is {len(mcp_instructions)} characters; "
@@ -1003,6 +1055,9 @@ class Agent:
         app.state.mcp_skills = self.mcp_skills
         app.state.exclude_from_catalog = frozenset(self.exclude_from_catalog)
         app.state.mcp_instructions = mcp_instructions
+        app.state.served_texts = (
+            *checked_texts,
+        )
         app.state.model_client = model_client
         app.state.oauth = oauth_store
         app.state.idp_rp = None

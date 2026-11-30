@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Sequence
 from urllib.parse import urlsplit
 
+from ..common.redact import find_secret_field
+
 UI_HTML_MAX_BYTES = 1_048_576
 UI_MIME_TYPE = "text/html;profile=mcp-app"
 _URI_MAX_CHARS = 256
@@ -176,8 +178,9 @@ def resolve_ui(
     ui: UiResource,
     secrets: dict[str, str],
 ) -> ResolvedUi:
-    """Boot-time: read and vet the page. ``secrets`` maps a field name to a
-    SecretStr value taken from settings / artifact_vars only (SI-4)."""
+    """Boot-time: read and vet the page. ``secrets`` maps a name to a secret
+    value: a settings / artifact_vars field name, or ``<namespace>/<field>``
+    for a credential-store value. Built by ``build_app`` (SI-4)."""
     if isinstance(ui.html, Path):
         try:
             with ui.html.open("rb") as fh:
@@ -200,12 +203,12 @@ def resolve_ui(
         raise ValueError(f"tool {tool_name!r} ui page is empty")
     if not text.lstrip().lower().startswith(_HTML_STARTS):
         raise ValueError(f"tool {tool_name!r} ui page is not an HTML document")
-    for name, secret in secrets.items():
-        if secret and secret in text:
-            raise ValueError(
-                f"tool {tool_name!r} ui page contains the value of secret field {name!r}; "
-                "remove it (the page is shown to every MCP client)"
-            )
+    leaked = find_secret_field(text, secrets)
+    if leaked is not None:
+        raise ValueError(
+            f"tool {tool_name!r} ui page contains the value of secret field {leaked!r}; "
+            "remove it (the page is shown to every MCP client)"
+        )
     return ResolvedUi(
         uri=ui.uri,
         tool_name=tool_name,

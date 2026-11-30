@@ -589,3 +589,15 @@ Entries ordered by LRN number.
 | LRN-590 | Test every token state an AC names with that state's own token | [LRN-590](LRN-590-ac-state-per-token-test.md) |
 | LRN-591 | Access gate must run before argument rewriting on every surface | [LRN-591](LRN-591-access-gate-before-rewrite.md) |
 | LRN-592 | New public names and signature changes need own CHANGELOG lines | [LRN-592](LRN-592-changelog-new-public-names.md) |
+| LRN-593 | Write-path check state captured after a mode switch narrows it | [LRN-593](LRN-593-check-before-mode-narrowing.md) |
+| LRN-594 | Boot secret scan must not decrypt undeclared rows | [LRN-594](LRN-594-boot-scan-decrypts-only-declared.md) |
+| LRN-595 | Skipped Reuses annotation left silent in the todo | [LRN-595](LRN-595-undocumented-reuse-deviation.md) |
+| LRN-596 | Coverage checks using git diff miss untracked files | [LRN-596](LRN-596-untracked-files-hide-coverage.md) |
+| LRN-597 | Stricter boot check shipped without ruling or upgrade note | [LRN-597](LRN-597-changelog-upgrade-note-gap.md) |
+| LRN-598 | Older doc bullet contradicts a widened boot check | [LRN-598](LRN-598-stale-doc-after-check-widened.md) |
+| LRN-599 | Same doc file describes one scan two different ways | [LRN-599](LRN-599-doc-file-self-contradiction.md) |
+| LRN-600 | Breaking behaviour filed only under Fixed or Added | [LRN-600](LRN-600-changelog-missing-changed-section.md) |
+| LRN-601 | Changelog bullet omits new names and tier labels | [LRN-601](LRN-601-changelog-names-and-tiers.md) |
+| LRN-602 | Doc omits guard conditions of the code path | [LRN-602](LRN-602-doc-guard-clause-coverage.md) |
+| LRN-603 | SI-2 boot-failure tests must also scan captured logs | [LRN-603](LRN-603-boot-test-checks-logs.md) |
+| LRN-604 | Security-labelled fail-closed checks still need Breaking entry | [LRN-604](LRN-604-security-fix-still-breaking.md) |

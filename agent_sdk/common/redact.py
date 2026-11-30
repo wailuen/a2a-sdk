@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import traceback
 import unicodedata
-from typing import Any
+from typing import Any, Mapping
 
 _SECRET_KEY = re.compile(
     r"(secret|token|password|api[_-]?key|authorization|credential|assertion|"
@@ -68,6 +68,21 @@ def drop_format_chars(value: str) -> str:
     if value.isascii():
         return value
     return "".join(c for c in value if unicodedata.category(c) != "Cf")
+
+
+SECRET_SCAN_MIN_LEN = 8
+
+
+def find_secret_field(text: str, secrets: Mapping[str, str]) -> str | None:
+    """Name of the first entry of ``secrets`` whose value occurs in ``text``, or
+    ``None``. Returns the key only, never the value (SI-2). ``secrets`` is a
+    pre-built ``{name: value}`` map (settings fields, or ``<namespace>/<field>``
+    for store values); this helper never reads the credential store itself
+    (SI-4). Empty values never match. C-123."""
+    for name, secret in secrets.items():
+        if secret and secret in text:
+            return name
+    return None
 
 
 def redact_value(text: str) -> str:
