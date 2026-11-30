@@ -4,7 +4,11 @@ All notable changes to `agent-sdk`. SemVer applies to the stable core
 (DESIGN.md §4.0); provisional surfaces (`agent_sdk.testing`, console
 internals, `contrib/`) may change in minors with notice here.
 
-## [Unreleased]
+## [0.31.0] — 2026-12-01
+
+Commits since v0.30.0: 874a98a fix: w077 GitHub issues GH-289, GH-291, GH-293; plus the w078 plan and the release-gate findings note.
+
+MCP sessions survive a restart (GH-293), tools can be marked model-only or page-only (GH-289), and a `ui=` tool can send its page raw data (GH-291). GH-294 (Claude.ai auto-connect) is not in this release; it moved to w078.
 
 🟠 Protocol surface: GH-293 makes `Mcp-Session-Id` a sealed token, so an MCP session survives a restart, the idle expiry and LRU eviction. Claude.ai's relay keeps using the old id for the `ui://` page read, so the MCP Apps panel no longer fails once after each deploy.
 
