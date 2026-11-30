@@ -4,7 +4,13 @@ All notable changes to `agent-sdk`. SemVer applies to the stable core
 (DESIGN.md §4.0); provisional surfaces (`agent_sdk.testing`, console
 internals, `contrib/`) may change in minors with notice here.
 
-## [Unreleased]
+## [0.30.0] — 2026-11-30
+
+Commits since v0.29.0: 7780484 fix: w076 GitHub issues GH-290, GH-292; plus the release-gate findings note.
+
+🟠 Security: GH-292 widens the boot secret scan of MCP Apps pages and `mcp_instructions` to credential-store values, and the admin credential write answers 409 when the value appears in a served text. This adds a new boot failure (see Breaking changes).
+
+🟡 Protocol surface: GH-290 adds `AGENT_SDK_MCP_APPS=on|off` (default `on`, unchanged behaviour). With `off`, the MCP surface is the same as an agent with no `ui=` tools.
 
 ### 🔴 Breaking changes
 - GH-292 (new boot failure): `build_app()` now fails boot when the stored value (8 or more characters) of a declared `secret=True`, non-url credential field appears in a `ui=` page or in `mcp_instructions`. Fields scanned: those declared by a registered source, and the reserved model (`__model__`), IdP sign-in (`__oauth_idp__`) and Bedrock forms. The store is read for this only when `mcp_instructions` is non-empty or a Tier 1 tool declares `ui=`. The error names `<namespace>/<field>` only. An agent that booted in v0.29.0 with such a value in a page or its instructions now fails to boot; this includes a non-secret value (for example a tenant id or region) on a field left at the default `secret=True`. Changed: `agent_sdk/app.py`, `agent_sdk/agent/ui_resource.py`, `agent_sdk/common/redact.py`. Ruling: https://github.com/wailuen/a2a-sdk/issues/292#issuecomment-7269614318. **Migration:** mark non-secret fields `secret=False`, or remove the value from the page or the instructions.
