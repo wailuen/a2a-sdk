@@ -171,6 +171,14 @@ never `RUN_ERROR`.
   a page all three are -32601. `tools/list` adds `_meta.ui.resourceUri` and
   `_meta["ui/resourceUri"]` to that tool; resources carry `_meta.ui` (`csp`,
   `prefersBorder`, `domain`) with mime type `text/html;profile=mcp-app`.
+  A tool with an effective `visibility` also gets `_meta.ui.visibility`, a sorted
+  array of `model` and/or `app` (GH-289), merged with `resourceUri`. App-only
+  tools are still listed (the host filters). Under `AGENT_SDK_MCP_APPS=off` the
+  key is absent and app-only tools are not listed and not callable.
+  A `ui=` tool that returns `ToolResult(value, page_data)` adds the `tools/call`
+  result `_meta["io.a2a-sdk/page"]` (GH-291): the dict, on success only; absent on
+  `isError` results, under `AGENT_SDK_MCP_APPS=off` and for a tool without `ui=`.
+  `POST /mcp`, `POST /mcp/messages` and an elicitation `resume_handler` all carry it.
 - Auth: OAuth 2.1 (Claude.ai connector flow) or API key; unauthenticated →
   401 with a `WWW-Authenticate` pointer to the protected-resource
   metadata. Discovery: both PRM variants + AS metadata, S256 PKCE only.
@@ -195,6 +203,18 @@ never `RUN_ERROR`.
   an owned `Mcp-Session-Id` must equal the version that session negotiated, else
   400 `unsupported MCP-Protocol-Version` (GH-273). An absent header uses the
   session's version. An unknown or other-owner session id stays 404.
+- Session lifecycle (GH-293): `Mcp-Session-Id` is a sealed token (51 characters,
+  base64url) signed with a key derived from `MASTER_KEY`. It names the version
+  and the elicitation flag the session negotiated and is bound to the caller.
+  After a restart, the 30-minute idle expiry or an LRU eviction, a request that
+  carries such an id is accepted for the same caller and the session is
+  re-created with the signed version and flag (counted against the per-identity
+  cap), for up to 7 days after issue. Another caller's id, a tampered id, a
+  too-old id and an id never issued here all give the same 404. A session ended
+  by `DELETE` or replaced by a new `initialize` is denied (404) until a restart.
+  `GET /mcp` and `POST /mcp` revive; the stream heartbeat does not.
+  `rotate-master-key` invalidates every id and clients re-initialize. The legacy
+  `/mcp/sse` transport keeps its own ids and is unchanged.
   Deviation (GH-266): a tool that declares `emits` (so it advertises
   `outputSchema`) but returns no value (None) answers `isError: false` with an
   empty text block and no `structuredContent`, although MCP 2025-06-18 says a
@@ -218,8 +238,9 @@ never `RUN_ERROR`.
   client model sees this text, so it must contain no secrets.
 - Sessions via `Mcp-Session-Id`; CORS preflight is an exact-origin table.
   `GET /mcp` with an `Mcp-Session-Id` applies the same checks as `POST`: over
-  64 characters → 400; unknown, expired or other-owner session → 404 (same
-  static body for all three 404 cases). No header → 200 SSE, as before.
+  64 characters → 400; unknown, other-owner, tampered, denied or too-old session → 404 (same
+  static body for every 404 case); an expired or restart-lost id is revived for
+  its owner (GH-293). No header → 200 SSE, as before.
 - Elicitation (GH-224): a tool's `ToolInterrupt` can ask the user a question
   mid-call over `POST /mcp`. It is used only when all three hold: the
   session's `initialize` declared `capabilities.elicitation` (`{}` counts as

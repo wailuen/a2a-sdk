@@ -82,6 +82,7 @@ from .reuse import (
     RESOLVED_MARKER_KEY,
     Reusable,
     index_entry_key,
+    peel_tool_result,
     resolve_reuse_fields,
     scan_resolved,
 )
@@ -1475,6 +1476,7 @@ async def run_loop(
             "input_schema": e.input_schema(include_reuse_hint=True),
         }
         for e in registry.all()
+        if not e.app_only
     ]
     if skills is not None and skills.skills:
         tool_specs.append(
@@ -1660,7 +1662,7 @@ async def run_loop(
                 continue
 
             entry = registry.get(tc.name)
-            if entry is None:
+            if entry is None or entry.app_only:
                 error = f"unknown tool {sanitize_text(tc.name)!r}"
                 yield ToolResultEvent(
                     tool_call_id=tc.tool_call_id, tool_name=tc.name, ok=False, error=error
@@ -2002,6 +2004,9 @@ async def run_loop(
             # the resolved index in place so a downstream tool call LATER
             # in this same run_loop call can already reference it.
             resolved_marker: dict[str, Any] | None = None
+            if ok:
+                # GH-291: page_data is MCP-only; this surface sees .value.
+                result, _ = peel_tool_result(result)
             if ok and isinstance(result, Reusable):
                 # RT-005: normalize BEFORE folding into resolved_index/the
                 # marker — a raw BaseModel here would plant a live pydantic

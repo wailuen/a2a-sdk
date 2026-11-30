@@ -67,7 +67,7 @@ from .loop import (
 )
 from .model_client import ModelClient
 from .registry import ToolRegistry, resolve_deferred_result
-from .reuse import RESOLVED_MARKER_KEY, Reusable
+from .reuse import RESOLVED_MARKER_KEY, Reusable, peel_tool_result
 from .skills import SkillsRegistry
 from ..sources import SourceAdapter
 
@@ -1091,6 +1091,8 @@ async def _run_deferred_background(
     # scan_resolved() rebuilds the index from it exactly like any other
     # marker (agent/reuse.py).
     resolved_marker: dict[str, Any] | None = None
+    # GH-291: page_data is MCP-only; this surface sees .value.
+    raw_result, _ = peel_tool_result(raw_result)
     if isinstance(raw_result, Reusable):
         jsonable_value = jsonable_reuse_value(raw_result.value)
         resolved_marker = {

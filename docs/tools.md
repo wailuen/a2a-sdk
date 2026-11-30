@@ -155,6 +155,22 @@ async def show_map(inp: MapInput) -> MapResult: ...
 - A tool with `ui=` but no `emits=` sends the page only the text result, with no
   `structuredContent`. Add `emits=` if the page needs typed data.
 - The CSP belongs to the page, so it is set on `UiResource`, not on the tool.
+- To send the page raw values (numbers, rows, ids) instead of display strings, return `ToolResult(value, page_data)`. `value` is the normal result: the text block, `emits` coercion and `outputSchema` use it, and A2A, AG-UI, the console and commitments see only it. `page_data` must be a `dict` with `str` keys; it reaches the page as the result `_meta["io.a2a-sdk/page"]` on MCP `tools/call` only, on success only.
+
+```python
+from agent_sdk import ToolResult
+
+@tools.tool(tier=1, ui=UiResource(uri="ui://app/view", html=PAGE))
+async def positions(inp: In) -> ToolResult:
+    """Open positions."""
+    rows = await load_rows(inp)
+    return ToolResult(
+        f"{len(rows)} open positions",
+        page_data={"rows": [{"id": r.id, "qty": r.qty, "px": r.px} for r in rows]},
+    )
+```
+
+  `ToolResult` nests with `Reusable` in either order and works as a generator's last yield or a `DeferredResult` result. A non-dict, a non-finite float or a lone surrogate gives `isError` with `tool output not serializable`. The text block, `structuredContent` and `_meta` together may not exceed 150,000 characters. `page_data` is checked against the same secret values as the page at boot (stored values refreshed after each admin credential write); a hit gives `isError`. A tool without `ui=`, or any tool under `AGENT_SDK_MCP_APPS=off`, has `page_data` dropped with one warning that names the tool; the call still succeeds.
 - `tools/list` carries `_meta.ui.resourceUri` and `_meta["ui/resourceUri"]`.
 - Keep the text result. Hosts that cannot show the page use it.
 - `AGENT_SDK_MCP_APPS=off` (default `on`) hides every page from MCP clients: no `resources` capability, no `_meta.ui` on `tools/list`, and `resources/*` answer -32601. The pages are still checked at boot. See `docs/deployment.md`.
@@ -204,6 +220,31 @@ async def dispatch(inp: DispatchInput) -> KpiCard | TimeSeriesChart:
   the A2UI extension advertises every member's catalog.
 - A `long_running` tool that declares `emits` and resolves to a value
   matching no member gets a text-only artifact (no card).
+
+## `visibility=` — who may call a tool from a page (MCP Apps)
+
+```python
+@tools.tool(tier=1, ui=UiResource(uri="ui://app/view", html=PAGE))
+async def open_dashboard(inp: In) -> Dashboard: ...
+
+@tools.tool(tier=1, visibility={"app"})
+async def refresh_rows(inp: In) -> Rows:
+    """Called by the page only."""
+```
+
+Values are `"model"`, `"app"` or both, as a non-empty set. `{"app"}` means only
+the page calls it; `{"model"}` means only the model. Tier 1 only. Anything else
+fails at import with a fixed message. `Agent(default_tool_visibility={"model"})`
+sets a default for every Tier 1 tool that sets none; a tool's own value wins.
+Without either, nothing changes.
+
+- `tools/list` adds `_meta.ui.visibility` (sorted array) and keeps `resourceUri`.
+- App-only tools are left out of the SDK's own model tools (A2A, AG-UI) and the
+  public agent card. The admin console still lists them, marked "app only".
+- Under `AGENT_SDK_MCP_APPS=off` app-only tools are not listed on MCP and
+  `tools/call` answers them like an unknown name.
+- Boot error: an app-only tool when no Tier 1 tool declares `ui=`. Boot warning:
+  a `ui=` tool whose own visibility is `{"app"}`.
 
 ## `require_role=` / `require_group=` — limit a tool to some people
 

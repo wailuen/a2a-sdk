@@ -661,7 +661,8 @@ async function renderTools(pane, ctx) {
         "div",
         { class: "tool-head" },
         el("span", { class: "mono tool-name" }, tool.name),
-        el("span", { class: `badge ${tool.tier === 1 ? "badge-ok" : ""}` }, `tier ${tool.tier}`)
+        el("span", { class: `badge ${tool.tier === 1 ? "badge-ok" : ""}` }, `tier ${tool.tier}`),
+        tool.app_only ? el("span", { class: "badge" }, "app only") : null
       ),
       el("p", { class: "muted tool-desc" }, tool.description),
       schemaWrap,

@@ -601,3 +601,14 @@ Entries ordered by LRN number.
 | LRN-602 | Doc omits guard conditions of the code path | [LRN-602](LRN-602-doc-guard-clause-coverage.md) |
 | LRN-603 | SI-2 boot-failure tests must also scan captured logs | [LRN-603](LRN-603-boot-test-checks-logs.md) |
 | LRN-604 | Security-labelled fail-closed checks still need Breaking entry | [LRN-604](LRN-604-security-fix-still-breaking.md) |
+| LRN-605 | Revive-on-request masks eviction in regression test | [LRN-605](LRN-605-revive-masks-eviction-test.md) |
+| LRN-606 | Secret holder seeded when its consumer cannot run | [LRN-606](LRN-606-holder-seeded-unconditionally.md) |
+| LRN-607 | Parity test covers a subset of named surfaces | [LRN-607](LRN-607-parity-test-surface-coverage.md) |
+| LRN-608 | Result wrapper hides DeferredResult from detection | [LRN-608](LRN-608-wrapper-defers-deferred-result.md) |
+| LRN-609 | CHANGELOG bullet omits changed files and helpers | [LRN-609](LRN-609-changelog-missing-changed-files.md) |
+| LRN-610 | Boot-time log assertions need capture_agent_sdk_logs | [LRN-610](LRN-610-boot-log-caplog-isolation.md) |
+| LRN-611 | Each CHANGELOG GH bullet needs its own Files list | [LRN-611](LRN-611-changelog-per-bullet-files.md) |
+| LRN-612 | Changed signatures and new names need Changed lines and tiers | [LRN-612](LRN-612-changelog-signature-tier-labels.md) |
+| LRN-613 | Cite every ruling URL the AC names, in every target file | [LRN-613](LRN-613-ruling-urls-unmet-ac.md) |
+| LRN-614 | Changed bullets need Migration line, ruling URL, upgrade note | [LRN-614](LRN-614-changed-migration-upgrade-notes.md) |
+| LRN-615 | CHANGELOG file list omits modified existing tests | [LRN-615](LRN-615-changelog-modified-tests-omitted.md) |

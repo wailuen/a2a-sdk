@@ -93,6 +93,7 @@ Fix 5 protocol conformance bugs surfaced by downstream agents after the 0.4.0 re
 | W74 [x] ✅ 2026-11-29 (GH-286 short credential note for every caller except api_key/bootstrap + allow-listed validator messages via input_error_types, GH-287 AGENT_SDK_MCP_OUTPUT_SCHEMA=full|omit; two post-wave fix rounds; archived by hand) | completed/w074-gh-issues.md | G | 3 | W73 |
 | W75 [x] ✅ 2026-11-29 (GH-288 roles/groups kept on Identity per sign-in + per-tool require_role/require_group gate, refuse only, keys always refused; two post-wave fix rounds; archived by hand) | completed/w075-gh-issues.md | G | 2 | W74 |
 | W76 [x] ✅ 2026-11-30 (GH-292 page + mcp_instructions secret scan covers declared secret=True credential-store fields, admin PUT 409 on a match, 8-char minimum; GH-290 AGENT_SDK_MCP_APPS=on|off, off byte-identical to no ui= tools, boot checks still run; archived by hand) | completed/w076-gh-issues.md | G | 2 | W75 |
+| W77 [x] ✅ 2026-12-01 (GH-293 sealed MCP session ids: HMAC subkey of MASTER_KEY, revive after restart / idle / LRU eviction, deny set for replaced and DELETEd ids; GH-289 tool visibility model/app, app-only hidden from all models and the card, opt-in default; GH-291 ToolResult page_data as CallToolResult._meta["io.a2a-sdk/page"]; GH-294 held at plan review and moved to w078; archived by hand) | completed/w077-gh-issues.md | G | 3 | W76 |
 
 ## Dependency graph
 

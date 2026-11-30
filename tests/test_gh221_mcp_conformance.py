@@ -128,10 +128,21 @@ async def test_get_unknown_and_other_owner_sessions_identical_404(client, app) -
     assert sid not in foreign.text and "0" * 32 not in unknown.text
 
 
-async def test_get_expired_session_is_404(client, app) -> None:
+async def test_get_expired_sealed_session_is_revived_but_injected_is_404(client, app) -> None:
     headers = await _init(client)
     sid = headers["Mcp-Session-Id"]
     rec = _sessions(app)[sid]
     _sessions(app)[sid] = (0.0, rec[1], rec[2])
-    r = await asyncio.wait_for(client.get("/mcp", headers=headers), timeout=3)
+    task = asyncio.ensure_future(client.get("/mcp", headers=headers))
+    done, _ = await asyncio.wait({task}, timeout=0.5)
+    assert not done  # GH-293: revived, so the stream opened
+    task.cancel()
+    assert sid in _sessions(app)
+
+    injected = _foreign_session(app)
+    rec = _sessions(app)[injected]
+    _sessions(app)[injected] = (0.0, rec[1], rec[2])
+    r = await asyncio.wait_for(
+        client.get("/mcp", headers={**_V, "Mcp-Session-Id": injected}), timeout=3
+    )
     assert r.status_code == 404

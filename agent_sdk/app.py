@@ -21,6 +21,7 @@ from asyncio import sleep as _asyncio_sleep
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, AsyncIterator, Callable, Literal
 from urllib.parse import urlsplit
 
@@ -31,7 +32,7 @@ from .a2ui.translator import A2uiCapabilities
 from .agent.bedrock import BedrockModelClient, require_bearer_auth_botocore
 from .agent.loop import LOAD_SKILL_TOOL, LoopPolicies
 from .agent.model_client import ModelClient
-from .agent.registry import ToolRegistry, ToolSet
+from .agent.registry import ToolRegistry, ToolSet, validate_visibility
 from .agent.skills import SkillsRegistry
 from .agent.ui_resource import ResolvedUi, resolve_ui
 from .auth.api_keys import ApiKeyStore, BootstrapManager
@@ -43,6 +44,7 @@ from .common.redact import SECRET_SCAN_MIN_LEN, find_secret_field
 from .config import BaseAgentSettings, parse_idp_issuer
 from .credentials.fields import CredentialField
 from .credentials.store import NS_BEDROCK, NS_MODEL, NS_OAUTH_IDP, CredentialStore, resolver_for_source, validate_namespace
+from .credentials.crypto import derive_subkey
 from .credentials.encrypted_sqlite import EncryptedSqliteStore
 from .models.content_types import ContentModel, MarketBriefing, content_type_for
 from .observability import configure_logging, request_id_middleware
@@ -56,6 +58,8 @@ from .tasks.store import TaskStore
 # forcing MASTER_KEY ceremony. Production requires a real MASTER_KEY (§4.4).
 _DEV_MASTER_KEY = "agent-sdk-dev-mode-master-key-do-not-use-in-production"
 
+_MCP_SESSION_KEY_INFO = b"agent-sdk/mcp-session-id/v1"
+
 _SWEEP_INTERVAL_SECONDS = 60.0
 
 # Markers unique to the Azurite emulator shortcut (GH-129 / RT-010): a
@@ -64,6 +68,98 @@ _SWEEP_INTERVAL_SECONDS = 60.0
 _AZURITE_MARKERS = ("UseDevelopmentStorage=true", "devstoreaccount1", "127.0.0.1:10002")
 
 logger = logging.getLogger(__name__)
+
+
+def build_secret_values(
+    settings: BaseModel,
+    artifact_vars: Mapping[str, Any],
+    sources: Mapping[Any, "_SourceRegistration"],
+    store: CredentialStore,
+    *,
+    include_store: bool = True,
+) -> dict[str, str]:
+    """The boot secret map: ``SecretStr`` settings and artifact variables by
+    name, plus (``include_store``) ``{"<namespace>/<field>": value}`` for every
+    declared ``secret=True``, non-url credential field (registered sources plus
+    the reserved model, IdP and Bedrock forms). Undeclared keys the store also
+    holds (token caches, API-key hashes) are never scanned. Reads one ``get``
+    per declared field rather than ``list_items`` per namespace, because
+    ``list_items`` decrypts undeclared rows such as ``msal_token_cache``.
+    Values shorter than ``SECRET_SCAN_MIN_LEN`` are skipped with a warning
+    naming the field only.
+
+    Used by the boot page/instructions check and, through ``PageSecrets``, by the
+    call-time ``page_data`` scan (GH-291). Lives here, not in ``credentials/``,
+    because it imports the admin field lists from ``routes/admin.py`` (an import
+    cycle otherwise). The result is never handed to tools, adapters or the admin
+    API (SI-4, SI-6)."""
+    from .routes.admin import _BEDROCK_FIELDS, _MODEL_FIELDS, _OAUTH_IDP_FIELDS
+
+    found: dict[str, str] = {
+        name: value.get_secret_value()
+        for name, value in [
+            *((n, getattr(settings, n, None)) for n in type(settings).model_fields),
+            *artifact_vars.items(),
+        ]
+        if isinstance(value, SecretStr)
+    }
+    if not include_store:
+        return found
+    declared: dict[str, list[CredentialField]] = {
+        reg.adapter_cls.source_name: reg.credentials for reg in sources.values()
+    }
+    declared[NS_MODEL] = list(_MODEL_FIELDS)
+    declared[NS_OAUTH_IDP] = list(_OAUTH_IDP_FIELDS)
+    declared[NS_BEDROCK] = list(_BEDROCK_FIELDS)
+    for namespace, fields in declared.items():
+        wanted = {f.name for f in fields if f.secret and f.type != "url"}
+        if not wanted:
+            continue
+        for name in sorted(wanted & set(store.list_fields(namespace))):
+            value = store.get(namespace, name)
+            if value is None:
+                continue
+            if len(value) < SECRET_SCAN_MIN_LEN:
+                logger.warning(
+                    "credential %s/%s is shorter than %d characters; "
+                    "not checked against served pages",
+                    namespace, name, SECRET_SCAN_MIN_LEN,
+                )
+                continue
+            found[f"{namespace}/{name}"] = value
+    return found
+
+
+class PageSecrets:
+    """Holds the secret map for the call-time ``page_data`` scan (GH-291).
+
+    SI-4 exception, recorded: this keeps decrypted credential-store values in
+    memory for the process lifetime. It is read only by the ``page_data`` scan in
+    ``routes/mcp.py``, never handed to tools, adapters or the admin API, and
+    filled only from declared secret fields through ``store.get``, with no new
+    settings or environment read. ``repr``/``str`` show no value and nothing
+    here is logged. ``rebuild`` re-reads the store; the admin credential writes
+    call it so a changed or deleted secret is seen on the next call (SI-6)."""
+
+    __slots__ = ("_build", "_values")
+
+    def __init__(
+        self, build: Callable[[], dict[str, str]] | None, initial: Mapping[str, str] | None = None
+    ) -> None:
+        self._build = build
+        self._values: dict[str, str] = dict(initial or {})
+
+    def rebuild(self) -> None:
+        if self._build is not None:
+            self._values = self._build()
+
+    def values(self) -> Mapping[str, str]:
+        return self._values
+
+    def __repr__(self) -> str:
+        return f"PageSecrets(entries={len(self._values)})"
+
+    __str__ = __repr__
 
 
 class _A2AInternalErrorMiddleware:
@@ -154,6 +250,7 @@ class Agent:
         console_static_dir: Path | None = None,
         lifespan_extras: list[Callable[[FastAPI], Any]] | None = None,
         mcp_skills: Literal["tool", "prompts"] | None = None,
+        default_tool_visibility: set[str] | frozenset[str] | None = None,
     ) -> None:
         """Assemble an agent from its parts.
 
@@ -201,6 +298,10 @@ class Agent:
                 are never listed or fetchable over MCP. Anything else raises
                 ``ValueError`` at build. When ``skills_dir`` is set,
                 ``load_skill`` is a reserved tool name.
+            default_tool_visibility: GH-289. ``{"model"}``, ``{"app"}`` or
+                both: the MCP Apps visibility of every Tier 1 tool that sets
+                none itself. A tool's own ``visibility=`` wins. ``None``
+                (default) changes nothing. Validated here, fixed error text.
             toolsets: ``ToolSet`` instances whose tools are registered.
             model_client: Override the auto-configured ``ModelClient``
                 (useful in tests and for non-Bedrock backends).
@@ -267,6 +368,11 @@ class Agent:
         self.mcp_instructions = mcp_instructions
         self.skills_dir = skills_dir
         self.mcp_skills = mcp_skills
+        self.default_tool_visibility = (
+            None
+            if default_tool_visibility is None
+            else validate_visibility(default_tool_visibility)
+        )
         self.exclude_from_catalog = list(exclude_from_catalog or [])
         self.toolsets = list(toolsets or [])
         self._model_client = model_client
@@ -483,48 +589,12 @@ class Agent:
             aws_session_token=credential_store.get(NS_BEDROCK, "aws_session_token"),
         )
 
-    def _store_secret_values(self, store: CredentialStore) -> dict[str, str]:
-        """``{"<namespace>/<field>": value}`` for every declared ``secret=True``,
-        non-url field (registered sources plus the reserved model, IdP and
-        Bedrock forms). Undeclared keys the store also holds (token caches,
-        API-key hashes) are never scanned. Reads one ``get`` per declared
-        field rather than ``list_items`` per namespace, because ``list_items``
-        decrypts undeclared rows such as ``msal_token_cache``. Values shorter than
-        ``SECRET_SCAN_MIN_LEN`` are skipped with a warning naming the field only.
-        The map is a local of ``build_app``; it is never stored (SI-4)."""
-        from .routes.admin import _BEDROCK_FIELDS, _MODEL_FIELDS, _OAUTH_IDP_FIELDS
-
-        declared: dict[str, list[CredentialField]] = {
-            reg.adapter_cls.source_name: reg.credentials for reg in self._sources.values()
-        }
-        declared[NS_MODEL] = list(_MODEL_FIELDS)
-        declared[NS_OAUTH_IDP] = list(_OAUTH_IDP_FIELDS)
-        declared[NS_BEDROCK] = list(_BEDROCK_FIELDS)
-        found: dict[str, str] = {}
-        for namespace, fields in declared.items():
-            wanted = {f.name for f in fields if f.secret and f.type != "url"}
-            if not wanted:
-                continue
-            for name in sorted(wanted & set(store.list_fields(namespace))):
-                value = store.get(namespace, name)
-                if value is None:
-                    continue
-                if len(value) < SECRET_SCAN_MIN_LEN:
-                    logger.warning(
-                        "credential %s/%s is shorter than %d characters; "
-                        "not checked against served pages",
-                        namespace, name, SECRET_SCAN_MIN_LEN,
-                    )
-                    continue
-                found[f"{namespace}/{name}"] = value
-        return found
+    def _resolve_master_key(self) -> str:
+        master = self.settings.master_key
+        return master.get_secret_value() if master else _DEV_MASTER_KEY
 
     def _build_credential_store(self) -> CredentialStore:
-        master_key = (
-            self.settings.master_key.get_secret_value()
-            if self.settings.master_key
-            else _DEV_MASTER_KEY
-        )
+        master_key = self._resolve_master_key()
         if self.settings.azure_storage_connection_string is not None:
             from .credentials.azure_table import AzureTableCredentialStore
 
@@ -699,7 +769,9 @@ class Agent:
         configure_access_log_filter()
         self._check_agent_name()
 
-        registry = ToolRegistry(self.toolsets, dict(self._sources))
+        registry = ToolRegistry(
+            self.toolsets, dict(self._sources), self.default_tool_visibility
+        )
         allowed_components = settings.a2ui_allowed_components
         self._validate_emits(registry, allowed_components=allowed_components)
 
@@ -801,16 +873,17 @@ class Agent:
             persona_str = self.persona  # type: ignore[assignment]
             mcp_instructions = self.mcp_instructions or ""
         mcp_instructions = mcp_instructions.strip()
-        secret_values = {
-            name: value.get_secret_value()
-            for name, value in [
-                *((n, getattr(settings, n, None)) for n in type(settings).model_fields),
-                *self.artifact_vars.items(),
-            ]
-            if isinstance(value, SecretStr)
-        }
-        if mcp_instructions or any(e.decl.ui is not None for e in registry.tier1()):
-            secret_values.update(self._store_secret_values(credential_store))
+        has_ui_tool = any(e.decl.ui is not None for e in registry.tier1())
+        sources_snapshot = dict(self._sources)
+        artifact_vars = dict(self.artifact_vars)
+
+        def _build_secret_values(include_store: bool = True) -> dict[str, str]:
+            return build_secret_values(
+                settings, artifact_vars, sources_snapshot, credential_store,
+                include_store=include_store,
+            )
+
+        secret_values = _build_secret_values(bool(mcp_instructions or has_ui_tool))
         leaked = find_secret_field(mcp_instructions, secret_values)
         if leaked is not None:
             raise ValueError(
@@ -831,6 +904,20 @@ class Agent:
             )
             if settings.mcp_apps == "on":
                 logger.info("mcp ui resource registered uri=%s", ui_decl.uri)
+        for vis_entry in registry.tier1():
+            if vis_entry.app_only and not has_ui_tool:
+                raise ValueError(
+                    f"tool {vis_entry.name!r} is app-only but no Tier 1 tool "
+                    "declares ui=; no page can call it"
+                )
+            if vis_entry.decl.ui is not None and vis_entry.decl.visibility == frozenset(
+                {"app"}
+            ):
+                logger.warning(
+                    "tool %s declares ui= and is app-only; the model cannot "
+                    "open its page",
+                    vis_entry.name,
+                )
         checked_texts = (
             mcp_instructions,
             *(res.html_text for res in ui_resources.values()),
@@ -842,6 +929,11 @@ class Agent:
                     sorted(ui_resources),
                 )
             ui_resources = {}
+        page_scan = has_ui_tool and settings.mcp_apps == "on"
+        page_secrets = PageSecrets(
+            _build_secret_values if page_scan else None,
+            secret_values if page_scan else None,
+        )
         del secret_values
         if len(mcp_instructions) > _MCP_INSTRUCTIONS_MAX_CHARS:
             raise ValueError(
@@ -1045,8 +1137,12 @@ class Agent:
         app.state.auth = auth
         app.state.registry = registry
         app.state.ui_resources = ui_resources
+        app.state.page_secrets = page_secrets
         app.state.adapters = {}  # filled at lifespan startup
         app.state.credential_store = credential_store
+        app.state.mcp_session_key = derive_subkey(
+            self._resolve_master_key(), _MCP_SESSION_KEY_INFO
+        )
         app.state.credential_fields = {
             reg.adapter_cls.source_name: reg.credentials for reg in sources.values()
         }

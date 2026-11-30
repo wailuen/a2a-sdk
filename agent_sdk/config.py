@@ -376,8 +376,9 @@ class BaseAgentSettings(BaseSettings):
         # Best-effort guard; the template's `--workers 1` is the real control.
         # Azure Table Storage backends share credentials, commitments and
         # subscriptions across replicas, but IdP flows, consent tickets, auth
-        # codes, access tokens, MCP sessions and the task store stay
-        # per-process. With OAuth/IdP sign-in on, run exactly one replica
+        # codes, access tokens and the task store stay per-process (MCP
+        # session ids are sealed with a MASTER_KEY subkey and survive a
+        # restart, GH-293, but the session table itself is per-process). With OAuth/IdP sign-in on, run exactly one replica
         # (GH-162). WEB_CONCURRENCY > 1 is unsupported within a process.
         if self.web_concurrency > 1:
             raise ValueError(

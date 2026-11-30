@@ -209,7 +209,7 @@ from __future__ import annotations
 import functools
 import types
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 from pydantic import BaseModel, TypeAdapter
@@ -302,6 +302,51 @@ class Reusable:
                 "(resolve_reuse_fields treats an explicit None argument as "
                 "not supplied)"
             )
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResult:
+    """Returned by a ``ui=`` tool to send its page raw values (GH-291).
+
+    ``value`` is the ordinary result: what the model, ``emits`` coercion, the
+    ``outputSchema`` and every non-MCP surface see, exactly as if the tool had
+    returned it directly. ``page_data`` is delivered only on the MCP
+    ``tools/call`` result, as ``_meta["io.a2a-sdk/page"]``, for the page to
+    read. It must be a ``dict`` with ``str`` keys; MCP checks that, a size
+    limit and a secret scan at call time (a tool without ``ui=`` or under
+    ``AGENT_SDK_MCP_APPS=off`` has it dropped with a warning).
+
+    Nests with ``Reusable`` in either order and resolves through a
+    ``DeferredResult`` or a generator's terminal yield. ``page_data`` is
+    untrusted on the page and must never hold a secret.
+    """
+
+    value: Any
+    page_data: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        from .deferred import DeferredResult  # local: keep import order free
+
+        inner = self.value.value if isinstance(self.value, Reusable) else self.value
+        if isinstance(inner, (DeferredResult, ToolResult)):
+            raise TypeError(
+                "ToolResult.value must not be a DeferredResult or a ToolResult; "
+                "return a DeferredResult that resolves to a ToolResult instead"
+            )
+
+
+def peel_tool_result(result: Any) -> tuple[Any, dict[str, Any] | None]:
+    """Remove a ``ToolResult`` layer, outside or inside a ``Reusable``; return
+    ``(result, page_data)``. What remains may still be a ``Reusable``, which
+    each caller unwraps itself."""
+    if isinstance(result, ToolResult):
+        return result.value, result.page_data
+    if isinstance(result, Reusable) and isinstance(result.value, ToolResult):
+        inner = result.value
+        if inner.value is None:
+            return None, inner.page_data
+        return replace(result, value=inner.value), inner.page_data
+    return result, None
 
 
 @dataclass(slots=True)

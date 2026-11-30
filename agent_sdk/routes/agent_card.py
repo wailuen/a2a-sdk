@@ -205,7 +205,7 @@ def build_agent_card(
         "defaultOutputModes": output_modes,
         # Tier-2 tools are A2A-only (§5.6); MCP tools/list exposes tier-1 only.
         # The card must not advertise tools MCP consumers cannot call (LRN-094).
-        "skills": [_skill_for(e) for e in registry.tier1()],
+        "skills": [_skill_for(e) for e in registry.tier1() if not e.app_only],
         "supportsAuthenticatedExtendedCard": False,
         "securitySchemes": {
             "bearer": {"type": "http", "scheme": "bearer"},

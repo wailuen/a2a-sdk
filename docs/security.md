@@ -111,6 +111,12 @@ Off by default (`AGENT_SDK_OAUTH_IDP=none`). With `oidc`:
 - Cannot combine with `AGENT_SDK_OAUTH_ONE_TIME_CONSENT=true` (boot refuses).
 - A user clicking Allow is recorded as `user_consented_at`, never as admin approval (`consented`). Switching sign-in back off with one-time consent on therefore never auto-approves a client that only a directory user allowed; the admin-key page is shown again.
 
+## Tool visibility (`visibility=`, GH-289)
+- `visibility` is a hint the MCP host enforces. The server cannot tell a call from a page from a call from the model: both use the same token. Model-only and app-only are host-enforced.
+- `require_role=` / `require_group=` is the only server-side gate. Use it for anything that must not be called by the wrong party.
+- The SDK's own model loop (A2A, AG-UI) never offers an app-only tool and refuses a model call that names one as an unknown tool. Under `AGENT_SDK_MCP_APPS=off`, MCP `tools/call` does the same.
+- Ruling: https://github.com/wailuen/a2a-sdk/issues/289#issuecomment-7269615295; sub-decision https://github.com/wailuen/a2a-sdk/issues/289#issuecomment-7279971945
+
 ## Tool access gate (`require_role=` / `require_group=`)
 - Set on `@tools.tool(...)`. Fail-closed: a call passes only for a signed-in user (`Identity.user` set) with known `roles` / `groups` that contain the required value. API keys (admin keys included), service keys, the bootstrap token, no identity, and `roles` / `groups` of `None` (unknown, groups overage) are always refused.
 - One shared check runs inside `ToolEntry.invoke_any` (MCP `tools/call`, admin try) and once per tool call in the agent loop (A2A, AG-UI), before the result cache lookup, so a cached result is never handed to a caller who fails the check now.
@@ -181,6 +187,7 @@ A page is shown to every MCP client, so it is treated as public.
 - The `ui://` URI needs a real host (no userinfo, no port) and no whitespace or control, format or other invisible Unicode characters. CSP hosts must be made of valid DNS labels (so `localhost` and an IPv4 address also pass); a port, if given, is 1 to 65535. Each origin is rebuilt from its parsed parts, so `https://A.com:0443`, `https://a.com:443` and `https://a.com` count as one (the default port 443 is dropped). Hosts must be plain ASCII.
 - Credential scan: boot fails if the page contains the value of any SecretStr settings field or SecretStr `artifact_vars` value. Plain-string `artifact_vars` values are not scanned. It also fails if the page contains the stored value (8 or more characters) of any declared `secret=True`, non-url credential field of a registered source or of the reserved model, IdP and Bedrock forms; the error names `<namespace>/<field>` only. Shorter values are skipped with a warning. See "Served-text secret scan" above. The error names the field, never the value.
 - `resources/read` for an unknown URI returns -32002 `resource not found` and never repeats the URI.
+- `page_data` (GH-291): a `ui=` tool may return `ToolResult(value, page_data)`; the dict rides the result `_meta["io.a2a-sdk/page"]`. The page must treat `_meta` as untrusted input. Keeping it from the model is a host best practice, not a security boundary: any MCP client sees it. Never put a secret in it. The SDK refuses a `page_data` that contains a SecretStr settings value or a stored declared secret (same set as the page boot check, with the stored values held in memory and refreshed after each admin credential write), with fixed error text; logs carry the tool name only. Over 150,000 serialized characters across `content`, `structuredContent` and `_meta` is refused too.
 - No new route. `resources/*` runs through the `/mcp` auth and session checks.
 
 ## Tool input errors

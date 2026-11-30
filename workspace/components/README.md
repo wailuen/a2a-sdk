@@ -129,6 +129,19 @@
 | C-136 | served_public_texts | agent_sdk/app.py (app.state holder) with the lookup helper in agent_sdk/common/redact.py | present |
 | C-137 | assert_mcp_surface_equal | agent_sdk/testing/mcp.py (beside C-056/C-126) | present |
 | C-138 | declared_secret_store_fields / collect_store_secrets | agent_sdk/credentials/fields.py (or agent_sdk/common/redact.py beside C-123) | present |
+| C-139 | derive_subkey (HKDF-SHA256 32-byte subkey of MASTER_KEY per info label; extension of C-001) | agent_sdk/credentials/crypto.py | present |
+| C-140 | sealed MCP session id codec (_seal_session_id / _unseal_session_id, GH-293) | agent_sdk/routes/mcp.py | present |
+| C-141 | resolve_master_key (single MASTER_KEY resolver, settings else DEV_MODE default) | agent_sdk/app.py | present |
+| C-142 | effective_tool_visibility (tool visibility over Agent default_tool_visibility) | agent_sdk/agent/registry.py | present |
+| C-143 | validate_tool_visibility (decoration-time visibility validator, sibling of C-132) | agent_sdk/agent/registry.py | present |
+| C-144 | ToolResult (frozen value + page_data wrapper beside Reusable, GH-291) | agent_sdk/agent/reuse.py | present |
+| C-145 | MCP result size cap (150,000 chars across content, structuredContent, _meta) | agent_sdk/routes/mcp.py | present |
+| C-146 | shared hardened OIDC discovery/JWKS fetch (GH-294; sub-entry of C-023) | agent_sdk/auth/oidc.py (module level) | present |
+| C-147 | IdJagVerifier (JWT-bearer assertion verifier, GH-294) | agent_sdk/auth/id_jag.py | planned |
+| C-148 | JtiReplayStore (bounded single-use (issuer, jti) store on C-024, refuse when full) | agent_sdk/auth/id_jag.py | planned |
+| C-149 | access-only token mint mode (mint_token_pair refresh=False) | agent_sdk/auth/oauth_tokens.py | present |
+| C-150 | rebuildable secret-value holder (repr-safe, rebuilt on admin credential write, GH-291) | agent_sdk/app.py (app.state) | present |
+| C-151 | email_domain_allowed(email, domains) | agent_sdk/auth/id_jag.py | planned |
 
 ## Descriptions
 

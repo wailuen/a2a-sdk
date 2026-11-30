@@ -22,3 +22,10 @@ def test_reuse_and_deferred_primitives_match_source_classes() -> None:
     assert agent_sdk.Reusable is Reusable
     assert agent_sdk.ReuseKind is ReuseKind
     assert agent_sdk.DeferredResult is DeferredResult
+
+
+def test_tool_result_is_a_top_level_export() -> None:
+    from agent_sdk.agent.reuse import ToolResult
+
+    assert "ToolResult" in agent_sdk.__all__
+    assert agent_sdk.ToolResult is ToolResult

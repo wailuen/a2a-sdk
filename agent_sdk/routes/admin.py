@@ -512,6 +512,14 @@ async def list_credentials(request: Request) -> dict[str, Any]:
     }
 
 
+def _rebuild_page_secrets(request: Request) -> None:
+    """GH-291: refresh the call-time ``page_data`` secret map after a write, so a
+    changed secret is caught on the next call and a deleted one no longer is."""
+    holder = getattr(request.app.state, "page_secrets", None)
+    if holder is not None:
+        holder.rebuild()
+
+
 @router.put(
     "/admin/api/credentials/{source}/{field_name}",
     dependencies=[Depends(require_admin)],
@@ -540,6 +548,7 @@ async def set_credential(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     _credential_store(request).set(namespace, field.name, value)
+    _rebuild_page_secrets(request)
     logger.info("credential set: %s/%s", namespace, field.name)
     return {"source": source, "field": field.name, "set": True}
 
@@ -551,6 +560,7 @@ async def set_credential(
 async def delete_credential(source: str, field_name: str, request: Request) -> dict[str, Any]:
     namespace, field = _resolve_credential_field(request, source, field_name)
     _credential_store(request).delete(namespace, field.name)
+    _rebuild_page_secrets(request)
     logger.info("credential deleted: %s/%s", namespace, field.name)
     return {"source": source, "field": field.name, "set": False}
 
@@ -569,6 +579,7 @@ async def list_tools(request: Request) -> dict[str, Any]:
                 "description": entry.description,
                 "input_schema": entry.input_schema(),
                 "sample": entry.decl.sample,
+                "app_only": entry.app_only,
             }
             for entry in registry.all()
         ]

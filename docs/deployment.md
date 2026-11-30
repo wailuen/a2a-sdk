@@ -223,9 +223,16 @@ production.
 
 **Anything that serves `/mcp` or OAuth connectors requires exactly one replica.**
 Set `minReplicas: 1` and `maxReplicas: 1`. The OAuth server is always mounted.
-Its flows, consent tickets, auth codes and access tokens, and all MCP sessions,
-live in the memory of one process. A sign-in or session that starts on one
-replica fails if the next call lands on another. The SDK logs one WARNING at
+Its flows, consent tickets, auth codes and access tokens, and the MCP session
+table, live in the memory of one process. A sign-in or session that starts on
+one replica fails if the next call lands on another.
+
+A restart is transparent to MCP sessions (GH-293): the session id is signed with
+a key derived from `MASTER_KEY`, so after a deploy the same client id is accepted
+again for the same caller (for up to 7 days after it was issued). This does not
+make a second replica safe, because the OAuth state above is still per-process.
+Keep `MASTER_KEY` stable across deploys. `rotate-master-key` invalidates every
+session id, and clients re-initialize. The SDK logs one WARNING at
 boot whenever a shared (Azure Table) store is configured.
 
 ```yaml

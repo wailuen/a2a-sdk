@@ -44,6 +44,7 @@ from .reuse import (
     reuse_field_types_for_model,
     reuse_fields_for_model,
     reuse_raw_override_for_model,
+    peel_tool_result,
     reuse_strict_for_model,
 )
 
@@ -488,10 +489,14 @@ class ToolDecl:
     # See tool_access_reason() / enforce_tool_access().
     require_role: str | None = None
     require_group: str | None = None
+    # GH-289: MCP Apps visibility ({"model", "app"} subset). None = unset.
+    visibility: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         _validate_claim_gate("require_role", self.require_role)
         _validate_claim_gate("require_group", self.require_group)
+        if self.visibility is not None:
+            self.visibility = validate_visibility(self.visibility, tier=self.tier)
         if not self.emits_types:
             self.emits_types = normalize_emits(self.emits)
 
@@ -533,6 +538,25 @@ def _validate_claim_gate(label: str, value: Any) -> None:
             f"{label} must be a non-empty string of at most {_CLAIM_GATE_MAX} "
             "characters with no whitespace or control characters"
         )
+
+
+_VISIBILITY_VALUES = frozenset({"model", "app"})
+_VISIBILITY_MSG = (
+    "visibility must be a non-empty set of 'model' and/or 'app', "
+    "on a Tier 1 tool"
+)
+
+
+def validate_visibility(value: Any, *, tier: int = 1) -> frozenset[str]:
+    """GH-289: fixed-text validator; the bad value is never echoed (SI-2)."""
+    if (
+        tier != 1
+        or not isinstance(value, (set, frozenset))
+        or not value
+        or not all(isinstance(v, str) and v in _VISIBILITY_VALUES for v in value)
+    ):
+        raise ValueError(_VISIBILITY_MSG)
+    return frozenset(value)
 
 
 def tool_access_reason(decl: ToolDecl, identity: Identity | None) -> str | None:
@@ -616,9 +640,12 @@ class ToolSet:
         input_error_types: set[str] | frozenset[str] | None = None,
         require_role: str | None = None,
         require_group: str | None = None,
+        visibility: set[str] | frozenset[str] | None = None,
     ) -> Callable:
         _validate_claim_gate("require_role", require_role)
         _validate_claim_gate("require_group", require_group)
+        if visibility is not None:
+            visibility = validate_visibility(visibility, tier=tier)
         error_types = _validate_input_error_types(
             frozenset() if input_error_types is None else input_error_types
         )
@@ -819,6 +846,7 @@ class ToolSet:
                     input_error_types=error_types,
                     require_role=require_role,
                     require_group=require_group,
+                    visibility=visibility,
                 )
             )
             return fn
@@ -829,6 +857,13 @@ class ToolSet:
 @dataclass(slots=True)
 class ToolEntry:
     decl: ToolDecl
+    # GH-289: effective visibility (the tool's own, else the Agent default
+    # for a Tier 1 tool). The shared ToolDecl is never mutated.
+    visibility: frozenset[str] | None = None
+
+    @property
+    def app_only(self) -> bool:
+        return self.visibility == frozenset({"app"})
 
     @property
     def name(self) -> str:
@@ -1081,6 +1116,7 @@ class ToolEntry:
         *,
         timeout: float | None = None,
         policies: "LoopPolicies | None" = None,
+        with_page_data: bool = False,
     ) -> Any:
         """Invoke this tool regardless of whether it is a coroutine or an
         async-generator (RT-002/LRN-116), optionally under a caller-supplied
@@ -1212,6 +1248,12 @@ class ToolEntry:
         that read the token syntax off the CHANGELOG or the loop-side
         ``input_schema(include_reuse_hint=True)`` description got a
         wrong-but-successful result instead of a diagnosable error.
+
+        GH-291: a ``ToolResult`` is stripped to its ``.value`` for every
+        caller, after any ``DeferredResult`` chain is resolved so the depth cap
+        and deadline still apply. ``with_page_data=True`` (only ``routes/mcp.py``
+        passes it) returns ``(value, page_data)`` instead; the access check and
+        timeout run identically in both modes.
         """
         enforce_tool_access(self.decl, current_identity())
         if self.decl.reuse_fields:
@@ -1260,9 +1302,10 @@ class ToolEntry:
         result = await resolve_deferred_result(
             result, tool_name=self.decl.name, handle_timeout=_handle_timeout
         )
+        result, page_data = peel_tool_result(result)
         if isinstance(result, Reusable):
             result = result.value
-        return result
+        return (result, page_data) if with_page_data else result
 
 
 class ToolRegistry:
@@ -1273,6 +1316,7 @@ class ToolRegistry:
         self,
         toolsets: list[ToolSet],
         registered_adapters: dict[type[SourceAdapter], Any],
+        default_visibility: frozenset[str] | None = None,
     ) -> None:
         self.entries: dict[str, ToolEntry] = {}
         ui_owner: dict[str, str] = {}
@@ -1298,7 +1342,10 @@ class ToolRegistry:
                             "the same ui uri (one tool, one page)"
                         )
                     ui_owner[decl.ui.uri] = decl.name
-                self.entries[decl.name] = ToolEntry(decl=decl)
+                effective = decl.visibility
+                if effective is None and decl.tier == 1:
+                    effective = default_visibility
+                self.entries[decl.name] = ToolEntry(decl=decl, visibility=effective)
 
     def get(self, name: str) -> ToolEntry | None:
         return self.entries.get(name)

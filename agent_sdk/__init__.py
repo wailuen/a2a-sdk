@@ -18,7 +18,7 @@ from .agent.deferred import DeferredResult
 from .agent.loop import LoopPolicies, ToolInterrupt
 from .agent.model_client import ModelClient, ModelResponse, ModelToolCall
 from .agent.registry import ToolInputValidationError, ToolSet
-from .agent.reuse import ReuseKind, Reusable
+from .agent.reuse import ReuseKind, Reusable, ToolResult
 from .agent.ui_resource import UiCsp, UiResource
 from .app import Agent
 from .common.redact import (
@@ -58,6 +58,7 @@ __all__ = [
     "SourceAdapter",
     "ToolInputValidationError",
     "ToolInterrupt",
+    "ToolResult",
     "ToolSet",
     "UiCsp",
     "UiResource",

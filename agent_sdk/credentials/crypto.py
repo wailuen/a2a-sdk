@@ -16,6 +16,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from ..models.errors import AgentError, ErrorCategory
@@ -42,6 +43,18 @@ def derive_key(master_key: str, salt: bytes) -> bytes:
         iterations=PBKDF2_ITERATIONS,
     )
     return kdf.derive(master_key.encode())
+
+
+def derive_subkey(master_key: str, info: bytes) -> bytes:
+    """Derive a 32-byte purpose-bound key from *master_key* via HKDF-SHA256 (no salt).
+
+    Different *info* values give independent keys, so a subkey never doubles as
+    the credential-store key. The master key is never part of an exception
+    message (SI-6).
+    """
+    return HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None, info=info
+    ).derive(master_key.encode())
 
 
 def encrypt(aes: Any, namespace: str, field: str, value: str) -> bytes:
@@ -92,4 +105,4 @@ def decrypt(aes: Any, namespace: str, field: str, blob: bytes) -> str:
         ) from exc
 
 
-__all__ = ["PBKDF2_ITERATIONS", "derive_key", "encrypt", "decrypt"]
+__all__ = ["PBKDF2_ITERATIONS", "derive_key", "derive_subkey", "encrypt", "decrypt"]

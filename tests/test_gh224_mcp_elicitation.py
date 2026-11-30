@@ -942,7 +942,8 @@ async def test_session_ttl_expiry_ends_call(gc_, monkeypatch) -> None:
     r = await gc_.post(
         "/mcp", json={"jsonrpc": "2.0", "id": 9, "method": "tools/list"}, headers=sess
     )
-    assert r.status_code == 404
+    # GH-293: the sealed id is revived, but the pending call still ended.
+    assert r.status_code == 200
     await call.finish()
     assert is_error(call.events[-1])
     assert len(pending(gc_.app)) == 0

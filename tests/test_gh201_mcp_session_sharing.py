@@ -54,6 +54,12 @@ def _other_client(client: httpx.AsyncClient) -> httpx.AsyncClient:
     )
 
 
+def _owned(client: httpx.AsyncClient) -> int:
+    sessions = _sessions(client.app)  # type: ignore[attr-defined]
+    owners = [rec[1] for rec in sessions.values()]
+    return max(owners.count(o) for o in set(owners))
+
+
 _CAP = 4
 
 
@@ -120,7 +126,10 @@ async def test_fifth_initialize_evicts_only_lru(
     for sid in (s1, s3, s4, s5):
         assert sid in sessions
         assert (await _list(client, sid)).status_code == 200
-    assert (await _list(client, s2)).status_code == 404
+    # GH-293: the evicted id is revived for its owner, through the same cap
+    assert (await _list(client, s2)).status_code == 200
+    assert s2 in sessions
+    assert _owned(client) <= small_cap
 
 
 async def test_reinitialize_evicts_only_presented_session(client: httpx.AsyncClient) -> None:
@@ -167,5 +176,29 @@ async def test_owner_at_cap_never_evicts_other_identity_at_global_cap(
             await _init(client)
         for _ in range(3):
             await _init(client)
+        # membership first: a request can revive an evicted sealed id (GH-293)
+        for sid in theirs:
+            assert sid in _sessions(client.app)  # type: ignore[attr-defined]
+        assert _owned(client) <= small_cap
+        for sid in theirs:
+            assert (await _list(other, sid)).status_code == 200
+
+
+async def test_reviving_owner_session_at_cap_never_evicts_other_identity(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, small_cap: int
+) -> None:
+    monkeypatch.setattr(mcp_routes, "_MAX_SESSIONS", 6)
+    async with _other_client(client) as other:
+        theirs = [await _init(other) for _ in range(2)]
+        mine = [await _init(client) for _ in range(small_cap + 2)]
+        sessions = _sessions(client.app)  # type: ignore[attr-defined]
+        evicted = [sid for sid in mine if sid not in sessions]
+        assert evicted
+        for sid in theirs:
+            assert sid in sessions
+        assert (await _list(client, evicted[0])).status_code == 200
+        for sid in theirs:
+            assert sid in sessions
+        assert _owned(client) <= small_cap
         for sid in theirs:
             assert (await _list(other, sid)).status_code == 200

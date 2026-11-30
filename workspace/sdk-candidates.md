@@ -1,48 +1,41 @@
-# SDK issue candidates — w076 (2026-11-30)
+# SDK issue candidates — w077 (2026-11-30)
 
-These critical/high findings from wave w076 are classified as
+These critical/high findings from wave w077 are classified as
 SDK-level. Status is re-checked against the final tree: fixed-in-wave candidates were
 already fixed by this wave; run `/sdk-issue-scan` on the still-open ones to file them on
 `wailuen/a2a-sdk`. One confirmation per filing — nothing is filed automatically.
 
-## Candidate 1: When AGENT_SDK_MCP_APPS=off, app.state.served_texts is built after ui_resources is emptied, so it holds only mcp_instructions. The admin PUT check then accepts a secret that is inside a ui page. resolve_ui still scans pages under off, so the next build_app fails and the agent cannot boot. Capture page texts before the off reset.
+## Candidate 1: The page-secrets holder is always filled with the full map of decrypted credential-store values, even when no tool declares ui= or when AGENT_SDK_MCP_APPS=off. Those secrets then stay in memory on app.state.page_secrets for the life of the process. Because the rebuild function is None in that case, a deleted or rotated secret is never dropped. This goes beyond the recorded SI-4 exception and contradicts DESIGN.md. Fix: seed the holder only when a ui= tool exists and MCP Apps is on; otherwise leave it empty. Add a test for the no-ui= case.
 - Severity: high
 - Component: security
 - File: agent_sdk/app.py
-- Status: fixed-in-wave (checked_texts captured before the off reset; tests/test_gh292_store_secret_scan.py::test_admin_put_409_under_apps_off_and_reboot_succeeds)
-- Rationale: Core SDK boot and admin route logic (agent_sdk/app.py, routes/admin.py). One accepted admin write can make every later restart fail.
-
-## Candidate 2: build_app always calls _store_secret_values, and list_items decrypts every row, including undeclared ones such as msal_token_cache. One row that cannot be decrypted fails boot with a generic error, even for agents that serve no page and no instructions. Only read declared fields, and only when there is served text to check.
-- Severity: high
-- Component: sdk/credentials
-- File: agent_sdk/app.py
 - Status: fixed-in-wave
-- Rationale: Credential store read path in SDK boot. A backward-compat break that turns unrelated store rows into boot failures.
+- Rationale: SDK internals (app boot, credential store handling) keep decrypted secrets in memory with no consumer. This is an SDK security defect, not agent code.
 
-## Candidate 3: The GH-157 bullet in DESIGN.md section 5.5 still says the mcp_instructions check does not cover credential-store values. Since GH-292 it does. DESIGN.md now contradicts itself between line 382 and line 437.
+## Candidate 2: When a ToolResult wraps a DeferredResult (directly or inside a Reusable), the SDK unwraps the ToolResult only after the deferred check has run. The deferred handle is never awaited, so the tool's real work never runs. MCP tools/call returns isError:false with the text 'DeferredResult(handle=<coroutine ...>)', and the A2A model messages also hold that text. The loop's own deferred check (near loop.py:1828) misses this case too. Fix: refuse a DeferredResult/ToolResult value in ToolResult.__post_init__, or unwrap before every deferred check; add MCP and A2A tests.
 - Severity: high
-- Component: security
-- File: DESIGN.md
+- Component: sdk/loop
+- File: agent_sdk/agent/registry.py
+- Status: fixed-in-wave (ToolResult.__post_init__ refuses a DeferredResult or ToolResult value, also inside a Reusable; tests/test_gh291_page_data.py::test_tool_result_refuses_deferred_value)
+- Rationale: Bug in the SDK tool registry and agent loop (ToolResult/DeferredResult handling) that leaks internal text onto the MCP and A2A wire and silently drops tool work.
+
+## Candidate 3: The regression test for LRN-428 (an owner at its session cap must never evict another caller's sessions) no longer proves anything. Since GH-293, a request with an evicted session id brings it back, and the test sends that request before it checks the session table. With eviction stubbed out to do nothing, the test still passes. Fix: check table membership for every foreign id before any request that can revive it. Also add a GH-293 case where the owner revives its own evicted id at the global cap.
+- Severity: high
+- Component: protocol/mcp
+- File: tests/test_gh201_mcp_session_sharing.py
+- Status: fixed-in-wave (membership asserted before any request; tests/test_gh201_mcp_session_sharing.py::test_reviving_owner_session_at_cap_never_evicts_other_identity added)
+- Rationale: SDK test guarding MCP session eviction rules in agent_sdk/routes/mcp.py has become toothless, so an SDK protocol regression could ship unnoticed.
+
+## Candidate 4: The GH-291 requirement asks for a test proving that a tool returning ToolResult gives the same output as a plain return on A2A, AG-UI, A2UI, admin Try and the commitments executor. Only A2A, AG-UI and admin Try are tested. No test covers an A2UI-negotiated request or a commitment fired for a ToolResult tool, and agent_sdk/contrib/commitments/executor.py was listed as changed but has no diff. Fix: add one parity test for A2UI and one for the commitments executor, and assert that 'ToolResult(' and the page marker never appear.
+- Severity: high
+- Component: sdk/loop
+- File: tests/test_gh291_page_data.py
+- Status: fixed-in-wave (tests/test_gh291_page_data.py::test_a2ui_output_identical_for_wrapper_and_plain and ::test_commitments_executor_identical_for_wrapper_and_plain)
+- Rationale: Missing SDK test coverage for how the new ToolResult wrapper behaves on SDK surfaces (A2UI delivery and the contrib commitments executor). This is SDK code coverage, not agent code.
+
+## Candidate 5: test_boot_warning_ui_tool_app_only fails when run on its own. It listens with the default pytest log capture around build_app(). When it is the first test to build an app, configure_logging() turns off log propagation for agent_sdk partway through, so the warning never reaches the capture. It passes only when an earlier test already set up logging. Fix: use capture_agent_sdk_logs from tests/_log_capture.py (or the sdk_caplog fixture) around build_app().
+- Severity: critical
+- Component: sdk/build
+- File: tests/test_gh289_tool_visibility.py
 - Status: fixed-in-wave
-- Rationale: SDK design doc that describes a security boot check is wrong about what the check covers.
-
-## Candidate 4: The MCP Apps pages section of docs/security.md lists only SecretStr settings and artifact_vars for the page scan. The new GH-292 paragraph in the same file says stored credential values are scanned too. The file gives two different answers.
-- Severity: high
-- Component: security
-- File: docs/security.md
-- Status: fixed-in-wave
-- Rationale: Public SDK security docs misstate how wide the page secret scan is.
-
-## Candidate 5: The DESIGN.md boot-check paragraph says the admin PUT answers 409 for any new secret=True value. The code also requires a non-url type and 8 or more characters. The paragraph also leaves out the short-value warning, the never-scanned namespaces and undeclared keys, the gate on reading the store, the off-mode behavior, and the per-replica limit.
-- Severity: high
-- Component: security
-- File: DESIGN.md
-- Status: fixed-in-wave
-- Rationale: SDK design doc for a security check is wider than the code in some clauses and silent on others.
-
-## Candidate 6: The three boot-failure tests check only the exception text for the sentinel secret. None captures agent_sdk log records. A change that logs the secret value would still pass. Wrap each build_app call in capture_agent_sdk_logs and check the records too.
-- Severity: high
-- Component: security
-- File: tests/test_gh292_store_secret_scan.py
-- Status: fixed-in-wave (boot-failure tests wrap build_app in capture_agent_sdk_logs)
-- Rationale: SDK security regression test does not guard against secret leaks into logs, which the SI-2 rule requires.
+- Rationale: Order-dependent failure in the SDK's own test suite, caused by the SDK's boot-time logging setup. It breaks the SDK test gate when tests run alone or in a different order.

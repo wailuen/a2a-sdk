@@ -4,7 +4,15 @@ Three verbs at ``/mcp``:
 
 - ``POST /mcp`` — JSON-RPC 2.0. Session id allocated on ``initialize`` and
   returned via ``Mcp-Session-Id``; a non-initialize POST bearing an
-  unknown/expired session id → 404 (initialize itself is the recovery path).
+  unknown, foreign, tampered, denied or too-old session id → 404 (initialize itself is the recovery path).
+  GH-293: the id is a sealed, HMAC-bound token (``_seal_session_id``), so an id
+  the in-memory table no longer holds (restart, idle TTL, LRU) is revived for
+  its owner only, for up to ``_SESSION_MAX_AGE_SECONDS`` (7 days); ids replaced
+  at initialize or ended by DELETE are denied (bounded deny set, lost on
+  restart). Every other unknown id is still 404. Rulings:
+  https://github.com/wailuen/a2a-sdk/issues/293#issuecomment-7272368167
+  (addendum https://github.com/wailuen/a2a-sdk/issues/293#issuecomment-7273524594)
+  https://github.com/wailuen/a2a-sdk/issues/293#issuecomment-7279971155
   GH-201: sessions are per client, not per identity — initialize evicts only
   the caller-owned session it presents, an identity holds at most
   ``_max_sessions_per_identity()`` (LRU; default 200, configurable), and a session-less non-initialize POST
@@ -103,7 +111,7 @@ the session's ``initialize`` declared ``capabilities.elicitation``, the
 negotiated version is 2025-06-18 or newer, and ``Accept`` includes
 ``text/event-stream``; the stream carries at most one ``elicitation/create``
 request, then exactly one response for the call id (``_open_answer_stream``).
-Legacy SSE (``/mcp/sse`` + ``/mcp/messages``) is unchanged. These streams are
+Legacy SSE (``/mcp/sse`` + ``/mcp/messages``) is unchanged and keeps uuid ids. These streams are
 admitted against their own budget (``_answer_streams()``), not the GET budget
 above, and a full budget answers in JSON mode, never 429. A POSTed JSON-RPC
 response whose id, session and identity match a pending ``elicitation/create``
@@ -115,6 +123,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import hashlib
+import hmac
 import json
 import logging
 import re
@@ -122,7 +132,8 @@ import secrets
 import time
 import uuid
 from collections import OrderedDict
-from typing import Any, AsyncIterator
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -135,6 +146,7 @@ from ..auth.identity import Identity
 from ..agent.ui_resource import UI_MIME_TYPE, ui_meta
 from ..auth.middleware import require_identity
 from ..common.body import BodyTooLarge, is_json_content_type, read_capped_body
+from ..common.bounded_store import BoundedStore
 from ..common.admission import (
     SlotTable,
     StreamSlot,
@@ -152,7 +164,14 @@ from ..common.json_strict import (
 )
 from ..common.origin import guard_origin
 from ..common.schema import flatten_schema, strip_schema_titles
-from ..common.redact import TITLE_TEXT_MAX_LEN, frame_locations, safe_line_text, sanitize_text
+from ..agent.reuse import Reusable, peel_tool_result
+from ..common.redact import (
+    TITLE_TEXT_MAX_LEN,
+    find_secret_field,
+    frame_locations,
+    safe_line_text,
+    sanitize_text,
+)
 from ..common import sse as sse_mod
 from ..common.sse import HEARTBEAT, SSE_HEADERS, sse_data
 from ..common.text import cap_whole_entries
@@ -195,6 +214,15 @@ _ELICITATION_MIN_VERSION = "2025-06-18"
 _ELICITATION_FORM_MODE_VERSION = "2025-11-25"
 _ELICIT_CONTENT_MAX_CHARS = 8192
 
+# GH-291: ``ToolResult.page_data`` rides the tools/call result as this ``_meta``
+# key. The limit counts the serialized ``content`` + ``structuredContent`` +
+# ``_meta`` of a result that carries page data. The texts are fixed (SI-2).
+PAGE_DATA_META_KEY = "io.a2a-sdk/page"
+PAGE_DATA_MAX_CHARS = 150_000
+_PAGE_DATA_TOO_LARGE = "tool output too large"
+_PAGE_DATA_REFUSED = "tool output refused"
+_NOT_SERIALIZABLE = "tool output not serializable"
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
@@ -223,6 +251,10 @@ _SESSION_ID_HEADER = "Mcp-Session-Id"
 
 SESSION_TTL_SECONDS = 30 * 60  # idle TTL
 _MAX_SESSIONS = 1_000
+# GH-293: a sealed session id outlives the in-memory table (restart, idle TTL,
+# LRU) for this long after it was issued; the signed issued_at enforces it.
+_SESSION_MAX_AGE_SECONDS = 7 * 24 * 3600
+_SESSION_FUTURE_SKEW_SECONDS = 60
 # GH-201: per-identity session cap. A shared API key or org-wide OAuth client
 # puts many clients on one identity key, so initialize must not evict siblings;
 # beyond this many live sessions the identity's least-recently-used one is
@@ -403,12 +435,142 @@ def _evict_identity_lru(sessions: _SessionTable, owner: str, cap: int) -> None:
         _remove_session(sessions, sid)
 
 
+_SEAL_FORMAT = 1
+_SEAL_LABEL = b"mcp-sid\x01"
+_SEAL_HEADER_LEN = 22
+_SEAL_TAG_LEN = 16
+_SEAL_LEN = _SEAL_HEADER_LEN + _SEAL_TAG_LEN
+_SEAL_CHARS = re.compile(r"[A-Za-z0-9_-]+")
+
+
+@dataclass(frozen=True)
+class _Unsealed:
+    version: str
+    elicitation: bool
+    issued_at: int
+
+
+def _seal_tag(key: bytes, header: bytes, owner: str) -> bytes:
+    owner_bytes = owner.encode()[:0xFFFF]
+    message = _SEAL_LABEL + header + len(owner_bytes).to_bytes(2, "big") + owner_bytes
+    return hmac.new(key, message, hashlib.sha256).digest()[:_SEAL_TAG_LEN]
+
+
+def _seal_session_id(
+    key: bytes,
+    owner: str,
+    version: str,
+    elicitation: bool,
+    *,
+    issued_at: int | None = None,
+) -> str:
+    """GH-293: the Mcp-Session-Id. ``0x01 | version u32 YYYYMMDD | issued_at u32 |
+    nonce 12 | flags 1 | HMAC(owner-bound)[:16]``, base64url without padding.
+    The owner is only an input to the tag, never part of the id."""
+    stamp = int(time.time()) if issued_at is None else issued_at
+    header = (
+        bytes([_SEAL_FORMAT])
+        + int(version.replace("-", "")).to_bytes(4, "big")
+        + stamp.to_bytes(4, "big")
+        + secrets.token_bytes(12)
+        + bytes([1 if elicitation else 0])
+    )
+    raw = header + _seal_tag(key, header, owner)
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _unseal_session_id(
+    key: bytes, session_id: str, owner: str, *, now: float | None = None
+) -> _Unsealed | str:
+    """The signed fields when *session_id* was issued to *owner* and is still
+    inside its max age, else the failure reason for the log line (never shown
+    to the client: every reason answers the same 404)."""
+    if not _SEAL_CHARS.fullmatch(session_id):
+        return "malformed"
+    try:
+        raw = base64.urlsafe_b64decode(session_id + "=" * (-len(session_id) % 4))
+    except ValueError:
+        return "malformed"
+    if len(raw) != _SEAL_LEN or raw[0] != _SEAL_FORMAT:
+        return "malformed"
+    if base64.urlsafe_b64encode(raw).decode().rstrip("=") != session_id:
+        return "malformed"
+    header, tag = raw[:_SEAL_HEADER_LEN], raw[_SEAL_HEADER_LEN:]
+    if not hmac.compare_digest(_seal_tag(key, header, owner), tag):
+        return "invalid"
+    issued_at = int.from_bytes(header[5:9], "big")
+    current = time.time() if now is None else now
+    if issued_at > current + _SESSION_FUTURE_SKEW_SECONDS:
+        return "invalid"
+    if current - issued_at > _SESSION_MAX_AGE_SECONDS:
+        return "expired"
+    digits = f"{int.from_bytes(header[1:5], 'big'):08d}"
+    version = f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
+    if version not in SUPPORTED_PROTOCOL_VERSIONS:
+        return "unsupported_version"
+    return _Unsealed(version, bool(header[21] & 1), issued_at)
+
+
+def _session_key(app: Any) -> bytes:
+    key: bytes = app.state.mcp_session_key
+    return key
+
+
+def _deny_set(app: Any) -> BoundedStore:
+    """Sealed ids ended on purpose (replaced at initialize, DELETEd). Bounded,
+    in-memory, lost on restart; when full the oldest denied id is dropped, so
+    only that id's own owner could revive it (GH-293)."""
+    store = getattr(app.state, "mcp_session_deny", None)
+    if store is None:
+        store = BoundedStore(_MAX_SESSIONS, full_policy="evict_oldest")
+        app.state.mcp_session_deny = store
+    return store
+
+
+def _deny_session(app: Any, session_id: str, owner: str) -> None:
+    """Deny *session_id* when it unseals for *owner*; a foreign or invalid id
+    is never recorded."""
+    sealed = _unseal_session_id(_session_key(app), session_id, owner)
+    if isinstance(sealed, str):
+        return
+    store = _deny_set(app)
+    if not store.contains(session_id) and store.is_full():
+        logger.warning("mcp session deny set full")
+    store.add(session_id, max(1.0, sealed.issued_at + _SESSION_MAX_AGE_SECONDS - time.time()))
+
+
+def _revive_session(
+    app: Any, sessions: _SessionTable, session_id: str, owner: str, *, peek: bool
+) -> str | None:
+    """Re-register a sealed id the table no longer holds, for its own owner only.
+    ``peek`` returns the signed version without registering or logging."""
+    sealed = _unseal_session_id(_session_key(app), session_id, owner)
+    reason = (
+        sealed
+        if isinstance(sealed, str)
+        else "denied" if _deny_set(app).contains(session_id) else None
+    )
+    if reason is not None or isinstance(sealed, str):
+        if not peek:
+            logger.info("mcp session not revived reason=%s", reason)
+        return None
+    if not peek:
+        _evict_identity_lru(sessions, owner, _max_sessions_per_identity(app))
+        sessions[session_id] = (time.time(), owner, sealed.version)
+        sessions.elicitation[session_id] = sealed.elicitation
+        _prune_sessions(sessions)
+        logger.info("mcp session revived")
+    return sealed.version
+
+
 def _session_alive(
     sessions: _SessionTable,
     session_id: str,
     owner: str,
     *,
     touch: bool = True,
+    app: Any = None,
+    peek: bool = False,
 ) -> str | None:
     """Presence + idle-TTL + ownership check. Returns the owned, live session's
     negotiated protocol version, else None. ``touch`` refreshes last-seen (LRU)
@@ -416,20 +578,36 @@ def _session_alive(
     request that is rejected early cannot keep a session alive. A mismatched
     owner is treated as not-found (no existence oracle; the client's recovery
     path is identical — re-initialize). Never evict on owner mismatch, only on
-    TTL expiry, so one caller can't delete another's live session."""
+    TTL expiry, so one caller can't delete another's live session.
+
+    GH-293: with ``app`` given, an id the table does not hold (restart, idle
+    TTL, LRU) is unsealed and revived for its HMAC-bound owner. A table entry
+    owned by someone else is never revived."""
     rec = sessions.get(session_id)
-    if rec is None:
-        return None
-    last_seen, sess_owner, sess_version = rec
-    if last_seen <= time.time() - SESSION_TTL_SECONDS:
+    if rec is not None:
+        last_seen, sess_owner, sess_version = rec
+        if last_seen > time.time() - SESSION_TTL_SECONDS:
+            if sess_owner != owner:
+                return None
+            if touch:
+                sessions[session_id] = (time.time(), owner, sess_version)
+                sessions.move_to_end(session_id)
+            return sess_version
         _remove_session(sessions, session_id)
+    if app is None:
         return None
-    if sess_owner != owner:
-        return None
-    if touch:
-        sessions[session_id] = (time.time(), owner, sess_version)
-        sessions.move_to_end(session_id)
-    return sess_version
+    return _revive_session(app, sessions, session_id, owner, peek=peek)
+
+
+def _check_mcp_session(
+    app: Any, session_id: str, owner: str, *, touch: bool = True, peek: bool = False
+) -> str | None:
+    """The one POST/GET session resolver (GH-293): live owned entry, else a
+    sealed-id revival. The stream heartbeat uses ``_session_alive`` directly
+    and never revives."""
+    return _session_alive(
+        _sessions(app), session_id, owner, touch=touch, app=app, peek=peek
+    )
 
 
 # RT-002 (round 5): the slot record is `common.admission.StreamSlot` (C-024),
@@ -920,7 +1098,10 @@ def _handle_tools_list(app: Any, params: dict[str, Any] | None = None) -> dict[s
     flattened by ``flatten_schema``."""
     if params is None:
         params = {}
-    all_entries: list[Any] = list(app.state.registry.tier1())
+    apps_off = app.state.settings.mcp_apps == "off"
+    all_entries: list[Any] = [
+        e for e in app.state.registry.tier1() if not (apps_off and e.app_only)
+    ]
     skill_tool: dict[str, Any] | None = None
     if _skills_mode(app) == "tool":
         listed = _mcp_skills(app)
@@ -957,6 +1138,10 @@ def _handle_tools_list(app: Any, params: dict[str, Any] | None = None) -> dict[s
         if entry.decl.ui is not None and entry.decl.ui.uri in page_uris:
             uri = entry.decl.ui.uri
             tool["_meta"] = {"ui": {"resourceUri": uri}, "ui/resourceUri": uri}
+        if entry.visibility is not None and not apps_off:
+            tool.setdefault("_meta", {}).setdefault("ui", {})["visibility"] = sorted(
+                entry.visibility
+            )
         tools.append(tool)
 
     result: dict[str, Any] = {"tools": tools}
@@ -1118,10 +1303,76 @@ def _interrupt_result(name: str, interrupt: ToolInterrupt) -> dict[str, Any]:
     }
 
 
-def _finish_tool_result(entry: Any, name: str, artifact: Any) -> dict[str, Any]:
+def _strings(obj: Any) -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            yield from _strings(key)
+            yield from _strings(value)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _strings(item)
+
+
+def _page_error(text: str) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": text}], "isError": True}
+
+
+def _attach_page_data(
+    app: Any, entry: Any, name: str, result: dict[str, Any], page_data: Any
+) -> dict[str, Any] | None:
+    """GH-291: put ``page_data`` in ``result["_meta"]`` or return the isError
+    result that replaces ``result``. Runs last, on a result already known to be
+    writable. Every log line carries the tool name only (SI-2)."""
+    if app is None or entry.decl.ui is None or app.state.settings.mcp_apps == "off":
+        logger.warning("mcp tool page data dropped tool=%s", name)
+        return None
+    try:
+        if not isinstance(page_data, dict) or not all(isinstance(k, str) for k in page_data):
+            raise TypeError("page_data")
+        meta = {PAGE_DATA_META_KEY: to_jsonable_python(page_data)}
+        meta_text = dumps_strict(meta)
+    except Exception:
+        logger.error("mcp tool output not serializable tool=%s", name)
+        return _page_error(_NOT_SERIALIZABLE)
+    total = len(meta_text) + sum(
+        len(dumps_strict(result[key])) for key in ("content", "structuredContent") if key in result
+    )
+    if total > PAGE_DATA_MAX_CHARS:
+        logger.error("mcp tool output over the page size limit tool=%s", name)
+        return _page_error(_PAGE_DATA_TOO_LARGE)
+    holder = getattr(app.state, "page_secrets", None)
+    if holder is not None and (
+        find_secret_field(meta_text, holder.values()) is not None
+        or find_secret_field("\n".join(_strings(meta)), holder.values()) is not None
+    ):
+        logger.error("mcp tool page data refused tool=%s", name)
+        return _page_error(_PAGE_DATA_REFUSED)
+    result["_meta"] = meta
+    return None
+
+
+def _finish_tool_result(
+    entry: Any,
+    name: str,
+    artifact: Any,
+    page_data: dict[str, Any] | None = None,
+    *,
+    app: Any = None,
+) -> dict[str, Any]:
     """Fold a tool's (or a ``resume_handler``'s) return into the tools/call
     result: emits coercion, None artifact, outputSchema rules, structuredContent
-    (GH-224 moved this out of ``_handle_tools_call`` so both returns share it)."""
+    (GH-224 moved this out of ``_handle_tools_call`` so both returns share it).
+
+    GH-291: ``page_data`` (from ``invoke_any(with_page_data=True)``, or a
+    ``ToolResult`` still wrapping ``artifact``, as a ``resume_handler`` returns
+    it) becomes ``_meta`` on a successful result only."""
+    artifact, peeled = peel_tool_result(artifact)
+    if page_data is None:
+        page_data = peeled
+    if isinstance(artifact, Reusable):
+        artifact = artifact.value
     emits_members = entry.decl.emits_types
     # RT-001/RT-002: a drained async-generator with no terminal yield resolves
     # to ToolTerminalResult(value=None) (registry.py's invoke_gen), and a plain
@@ -1249,6 +1500,10 @@ def _finish_tool_result(entry: Any, name: str, artifact: Any) -> dict[str, Any]:
             "content": [{"type": "text", "text": "tool output not serializable"}],
             "isError": True,
         }
+    if page_data is not None:
+        failure = _attach_page_data(app, entry, name, result, page_data)
+        if failure is not None:
+            return failure
     return result
 
 
@@ -1302,7 +1557,11 @@ async def _handle_tools_call(
     entry = app.state.registry.get(name)
     # A Tier 2 tool must be indistinguishable from an unknown name on this
     # surface (§5.6 — MCP exposes Tier 1 only).
-    if entry is None or entry.tier != 1:
+    if (
+        entry is None
+        or entry.tier != 1
+        or (entry.app_only and app.state.settings.mcp_apps == "off")
+    ):
         # SI-2: never reflect user-supplied tool name in error text.
         return {"__jrpc_unknown_tool__": "tool not found"}
     if call is not None:
@@ -1320,14 +1579,16 @@ async def _handle_tools_call(
         # seconds on top) — never folding the DeferredResult itself (its
         # repr, including the raw handle coroutine object, must never reach
         # the wire, and the handle must never be silently dropped unawaited).
-        artifact = await entry.invoke_any(arguments, app.state.adapters, timeout=timeout)
+        artifact, page_data = await entry.invoke_any(
+            arguments, app.state.adapters, timeout=timeout, with_page_data=True
+        )
     except ToolInterrupt as interrupt:
         if call is not None:
             return await _elicit_interrupt(app, call, entry, name, timeout, interrupt)
         return _interrupt_result(name, interrupt)
     except Exception as exc:
         return _tool_failure(exc, name, entry, timeout)
-    return _finish_tool_result(entry, name, artifact)
+    return _finish_tool_result(entry, name, artifact, page_data, app=app)
 
 
 # ---------------------------------------------------------------------------
@@ -1487,7 +1748,7 @@ async def _elicit_interrupt(
         return _interrupt_result(name, interrupt)
     except Exception as exc:
         return _tool_failure(exc, name, entry, timeout, resumed=True)
-    return _finish_tool_result(entry, name, artifact)
+    return _finish_tool_result(entry, name, artifact, app=app)
 
 
 async def _open_answer_stream(
@@ -1648,7 +1909,9 @@ async def mcp_post(
     early_id = request.headers.get(_SESSION_ID_HEADER)
     session_version: str | None = None
     if early_id is not None and len(early_id) <= 64:
-        session_version = _session_alive(sessions, early_id, owner, touch=False)
+        session_version = _check_mcp_session(
+            request.app, early_id, owner, touch=False, peek=True
+        )
     early_headers = {
         _PROTOCOL_VERSION_HEADER: (
             session_version
@@ -1719,9 +1982,8 @@ async def mcp_post(
     # Session lifecycle: an unknown/expired Mcp-Session-Id is a 404 — except
     # for initialize itself, the recovery path after a server restart.
     presented_session = request.headers.get(_SESSION_ID_HEADER)
-    # SI-3: cap header length before any lookup — server-issued ids are
-    # uuid4().hex (32 chars); 64 chars is generous for any future format while
-    # bounding memory and comparison cost. Value is never logged or echoed (SI-2).
+    # SI-3: cap header length before any lookup — server-issued ids are sealed
+    # tokens (51 chars, GH-293); 64 chars bounds memory and comparison cost. Value is never logged or echoed (SI-2).
     if presented_session is not None and len(presented_session) > 64:
         return JSONResponse(
             status_code=400,
@@ -1730,7 +1992,7 @@ async def mcp_post(
         )
     live_version: str | None = None
     if presented_session is not None and not is_initialize:
-        live_version = _session_alive(sessions, presented_session, owner)
+        live_version = _check_mcp_session(request.app, presented_session, owner)
         if live_version is None:
             return JSONResponse(
                 status_code=404, content={"error": "session not found"}, headers=base_headers
@@ -1810,15 +2072,18 @@ async def mcp_post(
             replaced = sessions.get(presented_session)
             if replaced is not None and replaced[1] == owner:
                 _remove_session(sessions, presented_session)
+            _deny_session(request.app, presented_session, owner)
         _evict_identity_lru(sessions, owner, _max_sessions_per_identity(request.app))
-        session_id = uuid.uuid4().hex
         negotiated_ver = response["result"].get("protocolVersion")
-        sessions[session_id] = (
-            time.time(),
-            owner,  # bound to the caller
-            negotiated_ver if negotiated_ver in SUPPORTED_PROTOCOL_VERSIONS else "2025-03-26",
+        session_version = (
+            negotiated_ver if negotiated_ver in SUPPORTED_PROTOCOL_VERSIONS else "2025-03-26"
         )
-        sessions.elicitation[session_id] = _declares_form_elicitation(message)
+        elicits = _declares_form_elicitation(message)
+        session_id = _seal_session_id(
+            _session_key(request.app), owner, session_version, elicits
+        )
+        sessions[session_id] = (time.time(), owner, session_version)  # bound to the caller
+        sessions.elicitation[session_id] = elicits
         _prune_sessions(sessions)
         headers[_SESSION_ID_HEADER] = session_id
         # P6-00: override the response version header with the negotiated
@@ -1867,7 +2132,7 @@ async def mcp_get(
             )
         sessions = _sessions(request.app)
         _prune_sessions(sessions)
-        if _session_alive(sessions, presented_session, _identity_key(identity)) is None:
+        if _check_mcp_session(request.app, presented_session, _identity_key(identity)) is None:
             return JSONResponse(
                 status_code=404,
                 content={"error": "session not found"},
@@ -1976,7 +2241,7 @@ async def mcp_delete(
     session_id = request.headers.get(_SESSION_ID_HEADER)
     # SI-3: cap header length before any lookup — mirrors mcp_post() (line 517)
     # and mcp_messages() (line 700). A value over 64 chars can never be a
-    # server-issued uuid4().hex (32 chars), so reject it with 400 rather than
+    # server-issued sealed id (51 chars, GH-293), so reject it with 400 rather than
     # letting an oversized id fall through to a silent idempotent 204.
     if session_id is not None and len(session_id) > 64:
         return JSONResponse(
@@ -1986,9 +2251,11 @@ async def mcp_delete(
         )
     if session_id:
         sessions = _sessions(request.app)
+        owner = _identity_key(identity)
         rec = sessions.get(session_id)
-        if rec is not None and rec[1] == _identity_key(identity):
+        if rec is not None and rec[1] == owner:
             _remove_session(sessions, session_id)
+        _deny_session(request.app, session_id, owner)
     return Response(status_code=204)
 
 
