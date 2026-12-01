@@ -568,3 +568,49 @@ async def test_oidc_errors_carry_no_upstream_text(caplog):
 def test_idp_denied_message_is_constant():
     assert str(IdpDenied("bad_aud")) == str(IdpDenied("expired"))
     assert IdpDenied("bad_aud").reason_code == "bad_aud"
+
+
+# ── GH-294: shared hardened fetch refuses non-public hosts for every URL ────
+
+@pytest.mark.parametrize("url", [
+    "https://10.0.0.5/keys", "https://127.0.0.1/keys", "https://169.254.169.254/keys",
+    "https://[::1]/keys",
+])
+async def test_shared_fetch_refuses_non_public_literal_host(url):
+    seen: list = []
+    transport = httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(200, json={}))
+    with pytest.raises(IdpUnavailable):
+        await oidc.fetch_json(url, transport=transport)
+    assert seen == []
+
+
+async def test_shared_fetch_refuses_host_resolving_to_private_ip(monkeypatch):
+    async def resolve(host):
+        return [(2, 1, 6, "", ("10.1.2.3", 0))]
+
+    built: list = []
+    monkeypatch.setattr(oidc, "_resolve", resolve)
+    monkeypatch.setattr(oidc.httpx, "AsyncClient", lambda *a, **k: built.append(1))
+    with pytest.raises(IdpUnavailable):
+        await oidc.fetch_json("https://keys.other-host.example/jwks", transport=None)
+    assert built == []
+
+
+async def test_shared_fetch_checks_each_hosts_not_only_the_issuer(monkeypatch):
+    """jwks_uri on a different host than the issuer is still screened."""
+    async def resolve(host):
+        ip = "10.9.9.9" if host == "keys.other-host.example" else "93.184.216.34"
+        return [(2, 1, 6, "", (ip, 0))]
+
+    monkeypatch.setattr(oidc, "_resolve", resolve)
+    served: list[str] = []
+
+    def handler(request):
+        served.append(request.url.host)
+        return httpx.Response(200, json={})
+
+    # transport given: DNS check is skipped by design, literal IPs still checked
+    await oidc.fetch_json("https://login.example.com/x", transport=httpx.MockTransport(handler))
+    with pytest.raises(IdpUnavailable):
+        await oidc.fetch_json("https://keys.other-host.example/jwks", transport=None)
+    assert served == ["login.example.com"]

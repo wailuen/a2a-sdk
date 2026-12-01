@@ -221,6 +221,7 @@ PAGE_DATA_META_KEY = "io.a2a-sdk/page"
 PAGE_DATA_MAX_CHARS = 150_000
 _PAGE_DATA_TOO_LARGE = "tool output too large"
 _PAGE_DATA_REFUSED = "tool output refused"
+_PAGE_DATA_UNAVAILABLE = "tool output unavailable"
 _NOT_SERIALIZABLE = "tool output not serializable"
 
 logger = logging.getLogger(__name__)
@@ -540,10 +541,18 @@ def _deny_session(app: Any, session_id: str, owner: str) -> None:
 
 
 def _revive_session(
-    app: Any, sessions: _SessionTable, session_id: str, owner: str, *, peek: bool
+    app: Any,
+    sessions: _SessionTable,
+    session_id: str,
+    owner: str,
+    *,
+    peek: bool,
+    quiet: bool = False,
 ) -> str | None:
     """Re-register a sealed id the table no longer holds, for its own owner only.
-    ``peek`` returns the signed version without registering or logging."""
+    ``peek`` returns the signed version without registering or logging a
+    revival (GH-295: the route registers via ``_commit_revived_session`` after
+    its admission checks); ``quiet`` also drops the not-revived line."""
     sealed = _unseal_session_id(_session_key(app), session_id, owner)
     reason = (
         sealed
@@ -551,7 +560,7 @@ def _revive_session(
         else "denied" if _deny_set(app).contains(session_id) else None
     )
     if reason is not None or isinstance(sealed, str):
-        if not peek:
+        if not quiet:
             logger.info("mcp session not revived reason=%s", reason)
         return None
     if not peek:
@@ -571,6 +580,7 @@ def _session_alive(
     touch: bool = True,
     app: Any = None,
     peek: bool = False,
+    quiet: bool = False,
 ) -> str | None:
     """Presence + idle-TTL + ownership check. Returns the owned, live session's
     negotiated protocol version, else None. ``touch`` refreshes last-seen (LRU)
@@ -596,17 +606,33 @@ def _session_alive(
         _remove_session(sessions, session_id)
     if app is None:
         return None
-    return _revive_session(app, sessions, session_id, owner, peek=peek)
+    return _revive_session(app, sessions, session_id, owner, peek=peek, quiet=quiet)
+
+
+def _commit_revived_session(app: Any, session_id: str, owner: str) -> None:
+    """Register a sealed id that ``_check_mcp_session(..., peek=True)`` accepted
+    but the table does not hold (GH-295). Call only after every admission check
+    (429, version 400) has passed, so a refused request never evicts a live
+    sibling session or cancels its parked elicitation."""
+    sessions = _sessions(app)
+    if session_id not in sessions:
+        _revive_session(app, sessions, session_id, owner, peek=False)
 
 
 def _check_mcp_session(
-    app: Any, session_id: str, owner: str, *, touch: bool = True, peek: bool = False
+    app: Any,
+    session_id: str,
+    owner: str,
+    *,
+    touch: bool = True,
+    peek: bool = False,
+    quiet: bool = False,
 ) -> str | None:
     """The one POST/GET session resolver (GH-293): live owned entry, else a
     sealed-id revival. The stream heartbeat uses ``_session_alive`` directly
     and never revives."""
     return _session_alive(
-        _sessions(app), session_id, owner, touch=touch, app=app, peek=peek
+        _sessions(app), session_id, owner, touch=touch, app=app, peek=peek, quiet=quiet
     )
 
 
@@ -1343,9 +1369,13 @@ def _attach_page_data(
         logger.error("mcp tool output over the page size limit tool=%s", name)
         return _page_error(_PAGE_DATA_TOO_LARGE)
     holder = getattr(app.state, "page_secrets", None)
-    if holder is not None and (
-        find_secret_field(meta_text, holder.values()) is not None
-        or find_secret_field("\n".join(_strings(meta)), holder.values()) is not None
+    secrets = holder.scan_values() if holder is not None else None
+    if secrets is None:
+        logger.error("mcp tool page data unavailable tool=%s", name)
+        return _page_error(_PAGE_DATA_UNAVAILABLE)
+    if (
+        find_secret_field(meta_text, secrets) is not None
+        or find_secret_field("\n".join(_strings(meta)), secrets) is not None
     ):
         logger.error("mcp tool page data refused tool=%s", name)
         return _page_error(_PAGE_DATA_REFUSED)
@@ -1910,7 +1940,7 @@ async def mcp_post(
     session_version: str | None = None
     if early_id is not None and len(early_id) <= 64:
         session_version = _check_mcp_session(
-            request.app, early_id, owner, touch=False, peek=True
+            request.app, early_id, owner, touch=False, peek=True, quiet=True
         )
     early_headers = {
         _PROTOCOL_VERSION_HEADER: (
@@ -1992,7 +2022,7 @@ async def mcp_post(
         )
     live_version: str | None = None
     if presented_session is not None and not is_initialize:
-        live_version = _check_mcp_session(request.app, presented_session, owner)
+        live_version = _check_mcp_session(request.app, presented_session, owner, peek=True)
         if live_version is None:
             return JSONResponse(
                 status_code=404, content={"error": "session not found"}, headers=base_headers
@@ -2005,6 +2035,8 @@ async def mcp_post(
                 content={"error": "unsupported MCP-Protocol-Version"},
                 headers={_PROTOCOL_VERSION_HEADER: SUPPORTED_PROTOCOL_VERSIONS[0]},
             )
+        # GH-295: register a revived id only after the 400 check passed.
+        _commit_revived_session(request.app, presented_session, owner)
     # GH-200: absent header on a non-initialize request → the version the
     # session negotiated at initialize, else 2025-03-26. Only values from
     # SUPPORTED_PROTOCOL_VERSIONS are ever echoed.
@@ -2132,7 +2164,12 @@ async def mcp_get(
             )
         sessions = _sessions(request.app)
         _prune_sessions(sessions)
-        if _check_mcp_session(request.app, presented_session, _identity_key(identity)) is None:
+        if (
+            _check_mcp_session(
+                request.app, presented_session, _identity_key(identity), peek=True
+            )
+            is None
+        ):
             return JSONResponse(
                 status_code=404,
                 content={"error": "session not found"},
@@ -2169,6 +2206,9 @@ async def mcp_get(
                 _PROTOCOL_VERSION_HEADER: SUPPORTED_PROTOCOL_VERSIONS[0],
             },
         )
+    if presented_session is not None:
+        # GH-295: register a revived id only after both 429 checks passed.
+        _commit_revived_session(request.app, presented_session, owner)
     stream_id = uuid.uuid4().hex
     # RT-001: the ASGI request task itself is the liveness fact _prune_get_streams
     # keys on — it stays not-done for the entire response cycle, StreamingResponse

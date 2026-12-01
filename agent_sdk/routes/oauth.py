@@ -61,6 +61,7 @@ from ..auth.middleware import (
     _prm_challenge,
     unauth_rate_limit,
 )
+from ..auth.id_jag import IdJagDenied, IdJagVerifier
 from ..auth.oauth_tokens import OAuthTokenStore
 from ..auth.oidc import IdpDenied, IdpFlowStore, IdpUnavailable, OidcRelyingParty
 from ..common.body import BodyTooLarge, read_capped_body
@@ -115,6 +116,14 @@ def _oauth(request: Request) -> OAuthTokenStore:
 
 def _runtime(request: Request) -> AuthRuntime:
     return request.app.state.auth
+
+
+JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+
+def _id_jag(request: Request) -> IdJagVerifier | None:
+    verifier: IdJagVerifier | None = getattr(request.app.state, "id_jag", None)
+    return verifier
 
 
 _IDP_COOKIE = "__Host-agent_sdk_idp"
@@ -219,22 +228,23 @@ async def oauth_protected_resource_mcp(request: Request) -> Response:
 async def oauth_authorization_server(request: Request) -> Response:
     store = _oauth(request)
     issuer = store.issuer
-    return _etag_json(
-        request,
-        {
-            "issuer": issuer,
-            "authorization_endpoint": f"{issuer}/oauth/authorize",
-            "token_endpoint": f"{issuer}/oauth/token",
-            "registration_endpoint": f"{issuer}/oauth/register",
-            "revocation_endpoint": f"{issuer}/oauth/revoke",
-            "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code", "refresh_token"],
-            "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": list(_AUTH_METHODS),
-            "scopes_supported": [],
-            "resource_indicators_supported": True,
-        },
-    )
+    metadata: dict[str, Any] = {
+        "issuer": issuer,
+        "authorization_endpoint": f"{issuer}/oauth/authorize",
+        "token_endpoint": f"{issuer}/oauth/token",
+        "registration_endpoint": f"{issuer}/oauth/register",
+        "revocation_endpoint": f"{issuer}/oauth/revoke",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": list(_AUTH_METHODS),
+        "scopes_supported": [],
+        "resource_indicators_supported": True,
+    }
+    if _id_jag(request) is not None:
+        metadata["grant_types_supported"].append(JWT_BEARER_GRANT)
+        metadata["client_id_metadata_document_supported"] = True
+    return _etag_json(request, metadata)
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +583,22 @@ def _error_redirect(redirect_uri: str, error: str, state: str) -> Response:
     return _client_redirect(f"{redirect_uri}{sep}{urlencode(query)}", redirect_uri, 302)
 
 
+def _static_client_refused(cleaned: dict[str, Any]) -> Response:
+    """A pre-registered static client (the shared Claude client id, GH-294) is
+    used by every user of its platform. Without IdP sign-in there is no user
+    to tell those connections apart, and one shared ``(oauth, client_id)``
+    binding would let them see each other's tasks and sessions (SI-5). So it
+    is never approved by an admin key or by one-time consent; it gets a code
+    only through IdP sign-in. RFC 6749 §4.1.2.1 ``unauthorized_client``.
+    Pre-registration ruling (covers the pre-registration only):
+    https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7279973002.
+    The refusal is ruled (per-connection key rejected; boot warns when the
+    assertion grant is on without IdP sign-in):
+    https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7313399763."""
+    logger.warning("oauth authorize refused: static client needs idp sign-in")
+    return _error_redirect(cleaned["redirect_uri"], "unauthorized_client", cleaned["state"])
+
+
 def _validate_authorize(
     store: OAuthTokenStore, params: dict[str, str]
 ) -> tuple[dict[str, Any] | None, Response | None]:
@@ -719,6 +745,8 @@ async def oauth_authorize_page(request: Request) -> Response:
     idp = _idp(request)
     if idp is not None:
         return await _federate(request, idp, params, cleaned)
+    if store.is_static_client(cleaned["client_id"]):
+        return _static_client_refused(cleaned)
 
     runtime = _runtime(request)
     client = store.get_client(cleaned["client_id"])
@@ -967,6 +995,8 @@ async def oauth_authorize_approve(request: Request) -> Response:
     if error is not None:
         return error
     assert cleaned is not None
+    if store.is_static_client(cleaned["client_id"]):
+        return _static_client_refused(cleaned)
 
     presented = _bearer(request) or form.get("api_key", "").strip()
     identity = (
@@ -1027,8 +1057,9 @@ def _token_success(pair: dict[str, Any]) -> JSONResponse:
         "access_token": pair["access_token"],
         "token_type": "Bearer",
         "expires_in": pair["expires_in"],
-        "refresh_token": pair["refresh_token"],
     }
+    if "refresh_token" in pair:
+        body["refresh_token"] = pair["refresh_token"]
     # OMIT the scope key entirely when empty — never `"scope": ""` (§5.5;
     # Claude.ai chokes on the empty-string form).
     if pair.get("scope"):
@@ -1115,6 +1146,56 @@ def _authenticate_client(
     return client_id, None
 
 
+def _assertion_refused(reason: str, response: JSONResponse) -> JSONResponse:
+    logger.warning("oauth assertion grant refused: %s", reason)
+    return response
+
+
+async def _assertion_grant(
+    request: Request, form: dict[str, str], store: OAuthTokenStore, verifier: IdJagVerifier
+) -> JSONResponse:
+    """ID-JAG ``jwt-bearer`` grant (GH-294): access-only mint, no refresh token.
+
+    Rulings:
+    https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7273986382,
+    https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7279973002,
+    https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7294987897."""
+    client_id, auth_error = _authenticate_client(request, form, store)
+    if auth_error is not None:
+        return _assertion_refused("invalid_client", auth_error)
+    allowed = request.app.state.assertion_client_ids
+    if not client_id or client_id not in allowed:
+        return _assertion_refused(
+            "client_not_allowed", _token_error("invalid_grant", "assertion is invalid")
+        )
+    assertion = form.get("assertion", "")
+    if not assertion:
+        return _assertion_refused(
+            "missing_assertion", _token_error("invalid_request", "missing required parameter")
+        )
+    audience = store.validate_audience(form.get("resource") or None)
+    if audience is None:
+        return _assertion_refused(
+            "invalid_target", _token_error("invalid_target", "resource is not served here")
+        )
+    try:
+        who = await verifier.verify(assertion, audience=store.issuer, client_id=client_id)
+    except IdJagDenied as exc:
+        return _assertion_refused(exc.reason, _token_error("invalid_grant", "assertion is invalid"))
+    pair = store.mint_token_pair(
+        client_id=client_id,
+        scope="",
+        audience=audience,
+        label=who.label,
+        user=who.user,
+        roles=None,
+        groups=None,
+        refresh=False,
+    )
+    logger.info("oauth token issued grant=jwt-bearer client_id=%s...", client_id[:8])
+    return _token_success(pair)
+
+
 @router.post("/oauth/token", dependencies=[Depends(unauth_rate_limit)])
 async def oauth_token(request: Request) -> JSONResponse:
     """No Bearer needed (PKCE; confidential clients also present their
@@ -1170,6 +1251,12 @@ async def oauth_token(request: Request) -> JSONResponse:
             return _token_error("invalid_grant", "token is invalid, expired, or rotated")
         logger.info("oauth token issued grant=refresh client_id=%s...", client_id[:8])
         return _token_success(pair2)
+
+    if grant_type == JWT_BEARER_GRANT:
+        verifier = _id_jag(request)
+        if verifier is not None:
+            return await _assertion_grant(request, form, store, verifier)
+        logger.warning("oauth assertion grant refused: disabled")
 
     if not grant_type:
         return _token_error("invalid_request", "grant_type is required")

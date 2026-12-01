@@ -211,8 +211,15 @@ never `RUN_ERROR`.
   re-created with the signed version and flag (counted against the per-identity
   cap), for up to 7 days after issue. Another caller's id, a tampered id, a
   too-old id and an id never issued here all give the same 404. A session ended
-  by `DELETE` or replaced by a new `initialize` is denied (404) until a restart.
-  `GET /mcp` and `POST /mcp` revive; the stream heartbeat does not.
+  by `DELETE` or replaced by a new `initialize` is denied (404) only while the
+  in-memory deny set holds it. Accepted deviation from MCP 2025-06-18 (a
+  terminated id MUST get 404): the set is lost on restart and drops its oldest
+  id once full, after which that id's owner can revive it for up to 7 days
+  (ruling: https://github.com/wailuen/a2a-sdk/issues/293#issuecomment-7279971155).
+  `GET /mcp` and `POST /mcp` revive; the stream heartbeat does not. A revived id
+  is registered only after the request passed the `GET` stream 429 checks and
+  the `POST` version 400 check (GH-295), so a refused request never evicts a
+  live sibling session.
   `rotate-master-key` invalidates every id and clients re-initialize. The legacy
   `/mcp/sse` transport keeps its own ids and is unchanged.
   Deviation (GH-266): a tool that declares `emits` (so it advertises

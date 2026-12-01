@@ -318,3 +318,30 @@ Messages name settings only, never values (SI-2). `oauth_idp=none` is unchanged.
 - Non-issuer-host endpoints (Google) via an extra-host allowlist.
 - Remembered per-(user, client) consent.
 - An SDK-side access list (rejected by D1; revisit only if Entra-only proves insufficient).
+
+## Addendum (GH-294): ID-JAG assertion grant
+
+Rulings: https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7273986382 (the grant; item 3 is this D1/D5 exception), https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7279973002 (the Claude client is pre-registered with the Claude callback only), https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7294987897 (email_verified and IdP key separation).
+
+Claude.ai auto-connect (Enterprise Managed Auth) posts a `jwt-bearer` ID-JAG assertion to `/oauth/token`
+and cannot use DCR or the browser sign-in. This is a narrow exception to D1 and D5, and nothing else
+in this ADR changes.
+
+- D1 (membership lives in the IdP only): the assertion issuer is trusted by exact string, but the SDK
+  admits a caller only when the `email` claim is in `AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS`, or an
+  explicit allow-all opt-out is set. For a non-Claude issuer `email_verified` must be `true`. This is
+  the one SDK-side access rule; it covers the assertion grant only.
+- D5 (identity shape): users from this grant are `claude:<lowercase email>` (Claude issuers) or
+  `<iss>#<sub>`. An IdP browser sign-in whose user id starts with `claude:` or contains `#` is refused,
+  so the two paths never share a key on the same client.
+- Access token only, no refresh token. Roles and groups are `None`.
+- The Claude client id is pre-registered and shared by every Claude user. With IdP sign-in off,
+  `/oauth/authorize` refuses it (`unauthorized_client`), even with an admin key or one-time consent,
+  because one shared `(oauth, client_id)` binding would mix users. Its browser flow needs
+  `AGENT_SDK_OAUTH_IDP=oidc`. The identity binding and the refresh-row schema are unchanged.
+  Ruled: the per-connection key is rejected and this refusal stands, including the side effect that
+  Claude.ai may pick the Claude client id for the browser flow and be refused when IdP sign-in is off.
+  Boot logs a warning when `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` is set and `AGENT_SDK_OAUTH_IDP` is not
+  `oidc`. Ruling: https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7313399763.
+- Off unless `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` is set; independent of `AGENT_SDK_OAUTH_IDP`.
+- Limits: the jti store is per process; Entra untested; no express admin setup.

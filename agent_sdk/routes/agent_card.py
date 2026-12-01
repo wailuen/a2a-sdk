@@ -128,6 +128,11 @@ def task_error_extension() -> AgentExtension:
     )
 
 
+def card_emits(registry: ToolRegistry) -> list[type]:
+    """GH-298: emits types of tools A2A and AG-UI can run (app-only tools excluded)."""
+    return [m for e in registry.all() if not e.app_only for m in e.decl.emits_types]
+
+
 def compute_a2ui_enabled(allowed_components: list[str] | None, emits: list[type]) -> bool:
     """The single A2UI on/off gate (GH-257); computed once in ``build_app()``."""
     return bool(supported_catalogs(allowed_components, emits))
@@ -163,7 +168,7 @@ def build_agent_card(
     """
     base_url = settings.resolved_base_url
     if emits is None:
-        emits = [m for e in registry.all() for m in e.decl.emits_types]
+        emits = card_emits(registry)
     extensions = []
     output_modes = ["text/plain", "application/json"]
     if a2ui_enabled:

@@ -18,7 +18,7 @@ import logging
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -90,6 +90,135 @@ def _host_of(url: str) -> str | None:
         return None
 
 
+async def _resolve(host: str) -> list[tuple[Any, ...]]:
+    return await asyncio.get_running_loop().getaddrinfo(host, None)  # type: ignore[no-any-return]
+
+
+async def check_public_host(url: str, transport: httpx.AsyncBaseTransport | None) -> None:
+    """Refuse a URL that is not https or whose host is (or resolves to) a
+    non-public address. Run for every fetched URL (C-146, C-025, SI-1)."""
+    host = _host_of(url)
+    if host is None:
+        raise IdpUnavailable()
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if _is_non_public_ip(literal):
+            raise IdpUnavailable()
+        return
+    if transport is not None:
+        return
+    try:
+        infos = await _resolve(host)
+    except OSError:
+        raise IdpUnavailable() from None
+    for info in infos:
+        if _is_non_public_ip(ipaddress.ip_address(info[4][0])):
+            raise IdpUnavailable()
+
+
+async def fetch(
+    method: str,
+    url: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None,
+    data: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    """One hardened outbound request: public host only, no redirects, timeout,
+    response size cap. Failures raise ``IdpUnavailable`` with a fixed message."""
+    await check_public_host(url, transport)
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=_TIMEOUT_SECONDS,
+            transport=transport,
+        ) as client:
+            async with client.stream(method, url, data=data) as resp:
+                declared = resp.headers.get("content-length")
+                if declared is not None and declared.isdigit() and int(declared) > _MAX_RESPONSE_BYTES:
+                    raise IdpUnavailable()
+                body = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > _MAX_RESPONSE_BYTES:
+                        raise IdpUnavailable()
+                return resp.status_code, bytes(body)
+    except IdpUnavailable:
+        raise
+    except Exception as exc:
+        logger.warning("idp request failed: %s", type(exc).__name__)
+        raise IdpUnavailable() from None
+
+
+async def fetch_json(url: str, *, transport: httpx.AsyncBaseTransport | None) -> dict[str, Any]:
+    status, body = await fetch("GET", url, transport=transport)
+    if status != 200:
+        raise IdpUnavailable()
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        raise IdpUnavailable() from None
+    if not isinstance(doc, dict):
+        raise IdpUnavailable()
+    return doc
+
+
+async def refresh_cached(
+    cached: _Cached | None, fetch_fn: Callable[[], Any], what: str
+) -> _Cached:
+    """Fetch fresh; on failure serve a copy younger than the stale cap."""
+    try:
+        return _Cached(await fetch_fn(), _now())
+    except IdpUnavailable:
+        if cached is not None and _now() - cached.fetched_at < _STALE_MAX:
+            logger.warning("idp %s refresh failed; serving stale copy", what)
+            return cached
+        raise
+
+
+class JwksCache:
+    """Key set cache for one ``jwks_uri``: one-hour TTL, stale copy on refresh
+    failure, one forced refetch per minute on an unknown ``kid``."""
+
+    def __init__(
+        self,
+        jwks_uri: Callable[[], Awaitable[str]],
+        transport: Callable[[], httpx.AsyncBaseTransport | None],
+    ) -> None:
+        self._jwks_uri = jwks_uri
+        self._transport = transport
+        self._cached: _Cached | None = None
+        self._last_forced: float | None = None
+        self._lock = asyncio.Lock()
+
+    async def _fetch(self) -> dict[str, Any]:
+        jwt = _import_jwt()
+        doc = await fetch_json(await self._jwks_uri(), transport=self._transport())
+        try:
+            keyset = jwt.PyJWKSet.from_dict(doc)
+        except Exception:
+            raise IdpUnavailable() from None
+        return {k.key_id: k.key for k in keyset.keys if k.key_id}
+
+    async def key_for(self, kid: str) -> Any:
+        async with self._lock:
+            cached = self._cached
+            if cached is None or _now() - cached.fetched_at >= _CACHE_TTL:
+                cached = self._cached = await refresh_cached(cached, self._fetch, "jwks")
+            if kid in cached.value:
+                return cached.value[kid]
+            last = self._last_forced
+            if last is not None and _now() - last < _FORCED_REFETCH_MIN_INTERVAL:
+                raise IdpDenied("unknown_kid")
+            self._last_forced = _now()
+            cached = self._cached = await refresh_cached(cached, self._fetch, "jwks")
+            if kid not in cached.value:
+                raise IdpDenied("unknown_kid")
+            return cached.value[kid]
+
+
 class OidcRelyingParty:
     def __init__(
         self,
@@ -102,85 +231,19 @@ class OidcRelyingParty:
         self._transport = transport
         self._issuer_host = _host_of(config.issuer)
         self._discovery: _Cached | None = None
-        self._jwks: _Cached | None = None
-        self._last_forced_jwks: float | None = None
         self._discovery_lock = asyncio.Lock()
-        self._jwks_lock = asyncio.Lock()
-
-    async def _check_issuer_host(self) -> None:
-        host = self._issuer_host
-        if host is None:
-            raise IdpUnavailable()
-        try:
-            literal = ipaddress.ip_address(host)
-        except ValueError:
-            literal = None
-        if literal is not None:
-            if _is_non_public_ip(literal):
-                raise IdpUnavailable()
-            return
-        if self._transport is not None:
-            return
-        try:
-            infos = await asyncio.get_running_loop().getaddrinfo(host, None)
-        except OSError:
-            raise IdpUnavailable() from None
-        for info in infos:
-            if _is_non_public_ip(ipaddress.ip_address(info[4][0])):
-                raise IdpUnavailable()
+        self._jwks_cache = JwksCache(self._jwks_uri, lambda: self._transport)
 
     async def _request(
         self, method: str, url: str, *, data: dict[str, str] | None = None
     ) -> tuple[int, bytes]:
-        await self._check_issuer_host()
-        try:
-            async with httpx.AsyncClient(
-                follow_redirects=False,
-                timeout=_TIMEOUT_SECONDS,
-                transport=self._transport,
-            ) as client:
-                async with client.stream(method, url, data=data) as resp:
-                    declared = resp.headers.get("content-length")
-                    if declared is not None and declared.isdigit() and int(declared) > _MAX_RESPONSE_BYTES:
-                        raise IdpUnavailable()
-                    body = bytearray()
-                    async for chunk in resp.aiter_bytes():
-                        body.extend(chunk)
-                        if len(body) > _MAX_RESPONSE_BYTES:
-                            raise IdpUnavailable()
-                    return resp.status_code, bytes(body)
-        except IdpUnavailable:
-            raise
-        except Exception as exc:
-            logger.warning("idp request failed: %s", type(exc).__name__)
-            raise IdpUnavailable() from None
-
-    async def _get_json(self, url: str) -> dict[str, Any]:
-        status, body = await self._request("GET", url)
-        if status != 200:
-            raise IdpUnavailable()
-        try:
-            doc = json.loads(body)
-        except ValueError:
-            raise IdpUnavailable() from None
-        if not isinstance(doc, dict):
-            raise IdpUnavailable()
-        return doc
-
-    async def _refresh(
-        self, cached: _Cached | None, fetch: Callable[[], Any], what: str
-    ) -> _Cached:
-        try:
-            return _Cached(await fetch(), _now())
-        except IdpUnavailable:
-            if cached is not None and _now() - cached.fetched_at < _STALE_MAX:
-                logger.warning("idp %s refresh failed; serving stale copy", what)
-                return cached
-            raise
+        return await fetch(method, url, transport=self._transport, data=data)
 
     async def _fetch_discovery(self) -> dict[str, str]:
         issuer = self._config.issuer
-        doc = await self._get_json(f"{issuer.rstrip('/')}/.well-known/openid-configuration")
+        doc = await fetch_json(
+            f"{issuer.rstrip('/')}/.well-known/openid-configuration", transport=self._transport
+        )
         if doc.get("issuer") != issuer:
             raise IdpUnavailable()
         out: dict[str, str] = {}
@@ -195,36 +258,16 @@ class OidcRelyingParty:
         async with self._discovery_lock:
             cached = self._discovery
             if cached is None or _now() - cached.fetched_at >= _CACHE_TTL:
-                cached = self._discovery = await self._refresh(
+                cached = self._discovery = await refresh_cached(
                     cached, self._fetch_discovery, "discovery"
                 )
             return cached.value  # type: ignore[no-any-return]
 
-    async def _fetch_jwks(self) -> dict[str, Any]:
-        jwt = _import_jwt()
-        endpoints = await self._discover()
-        doc = await self._get_json(endpoints["jwks_uri"])
-        try:
-            keyset = jwt.PyJWKSet.from_dict(doc)
-        except Exception:
-            raise IdpUnavailable() from None
-        return {k.key_id: k.key for k in keyset.keys if k.key_id}
+    async def _jwks_uri(self) -> str:
+        return (await self._discover())["jwks_uri"]
 
     async def _key_for(self, kid: str) -> Any:
-        async with self._jwks_lock:
-            cached = self._jwks
-            if cached is None or _now() - cached.fetched_at >= _CACHE_TTL:
-                cached = self._jwks = await self._refresh(cached, self._fetch_jwks, "jwks")
-            if kid in cached.value:
-                return cached.value[kid]
-            last = self._last_forced_jwks
-            if last is not None and _now() - last < _FORCED_REFETCH_MIN_INTERVAL:
-                raise IdpDenied("unknown_kid")
-            self._last_forced_jwks = _now()
-            cached = self._jwks = await self._refresh(cached, self._fetch_jwks, "jwks")
-            if kid not in cached.value:
-                raise IdpDenied("unknown_kid")
-            return cached.value[kid]
+        return await self._jwks_cache.key_for(kid)
 
     async def build_authorize_url(self, state: str, nonce: str, code_challenge: str) -> str:
         endpoint = (await self._discover())["authorization_endpoint"]
@@ -322,7 +365,7 @@ class OidcRelyingParty:
             raise IdpDenied("missing_claim") from None
         except jwt.InvalidSignatureError:
             raise IdpDenied("bad_signature") from None
-        except jwt.PyJWTError:
+        except (jwt.PyJWTError, TypeError, ValueError):
             raise IdpDenied("invalid_token") from None
 
         aud = claims.get("aud")
@@ -351,6 +394,9 @@ class OidcRelyingParty:
             user = f"{tid}:{oid}"
         else:
             user = sub
+        if user.startswith("claude:") or "#" in user:
+            logger.warning("idp sign-in refused: reserved user id class")
+            raise IdpDenied("reserved_user_id")
 
         raw_roles = claims.get("roles")
         raw_groups = claims.get("groups")

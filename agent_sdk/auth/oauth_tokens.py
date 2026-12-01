@@ -224,6 +224,7 @@ class OAuthTokenStore:
         require_user: bool = False,
         refresh_reuse_window_seconds: int = DEFAULT_REFRESH_REUSE_WINDOW_SECONDS,
         access_ttl_seconds: int = ACCESS_TTL_SECONDS,
+        static_clients: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         if access_ttl_seconds < 1:
             raise ValueError("access_ttl_seconds must be at least 1")
@@ -232,6 +233,8 @@ class OAuthTokenStore:
         self._refresh_reuse_window = max(int(refresh_reuse_window_seconds), 0)
         self._session_ttl = session_ttl_seconds
         self._require_user = require_user
+        # Pre-registered public clients (GH-294): never persisted, never evicted.
+        self._static_clients = dict(static_clients or {})
         self.issuer = issuer.rstrip("/")
         self.canonical_resource = canonical_resource.rstrip("/")
         # The exact two-value audience equivalence set (§5.5).
@@ -288,7 +291,13 @@ class OAuthTokenStore:
         logger.info("oauth client registered client_id=%s...", client_id[:8])
         return record
 
+    def is_static_client(self, client_id: str) -> bool:
+        return client_id in self._static_clients
+
     def get_client(self, client_id: str) -> dict[str, Any] | None:
+        static = self._static_clients.get(client_id)
+        if static is not None:
+            return dict(static)
         raw = self._store.get(NS_OAUTH_CLIENTS, client_id)
         if raw is None:
             return None
@@ -324,6 +333,8 @@ class OAuthTokenStore:
         "an admin approved this client". Never call this from a path a
         non-admin can drive; IdP user consent uses :meth:`mark_user_consented`.
         """
+        if client_id in self._static_clients:
+            return
         record = self.get_client(client_id)
         if record is not None and not record.get("consented"):
             record["consented"] = True
@@ -336,6 +347,8 @@ class OAuthTokenStore:
         can drive this, so it must never be promoted to admin approval if the
         operator later switches sign-in off with one-time consent on.
         """
+        if client_id in self._static_clients:
+            return
         record = self.get_client(client_id)
         if record is not None and not record.get("user_consented_at"):
             record["user_consented_at"] = _now()
@@ -476,10 +489,13 @@ class OAuthTokenStore:
         now: float | None = None,
         roles: frozenset[str] | None = None,
         groups: frozenset[str] | None = None,
+        refresh: bool = True,
     ) -> dict[str, Any]:
         """Mint an access+refresh pair sharing one rotation family. The
         audience travels from the code metadata into both tokens and survives
-        every subsequent rotation (§5.5)."""
+        every subsequent rotation (§5.5). ``refresh=False`` mints the access
+        token only: no refresh record is written and the result has no
+        ``refresh_token`` key (assertion grant, GH-294)."""
         family = family_id or secrets.token_urlsafe(16)
         if now is None:
             now = _now()
@@ -515,7 +531,10 @@ class OAuthTokenStore:
         while len(self._access) > _MAX_ACCESS_TOKENS:
             self._access.popitem(last=False)
 
-        refresh = secrets.token_urlsafe(32)
+        if not refresh:
+            return {"access_token": access, "expires_in": int(access_ttl), "scope": scope}
+
+        refresh_token = secrets.token_urlsafe(32)
         refresh_record: dict[str, Any] = {
             "client_id": client_id,
             "scope": scope,
@@ -537,10 +556,10 @@ class OAuthTokenStore:
             refresh_record["groups"] = sorted(groups)
         if family_expires_at is not None:
             refresh_record["family_expires_at"] = family_expires_at
-        self._store.set(NS_OAUTH_REFRESH, _hash(refresh), json.dumps(refresh_record))
+        self._store.set(NS_OAUTH_REFRESH, _hash(refresh_token), json.dumps(refresh_record))
         return {
             "access_token": access,
-            "refresh_token": refresh,
+            "refresh_token": refresh_token,
             "expires_in": int(access_ttl),
             "scope": scope,
         }

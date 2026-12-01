@@ -612,3 +612,21 @@ Entries ordered by LRN number.
 | LRN-613 | Cite every ruling URL the AC names, in every target file | [LRN-613](LRN-613-ruling-urls-unmet-ac.md) |
 | LRN-614 | Changed bullets need Migration line, ruling URL, upgrade note | [LRN-614](LRN-614-changed-migration-upgrade-notes.md) |
 | LRN-615 | CHANGELOG file list omits modified existing tests | [LRN-615](LRN-615-changelog-modified-tests-omitted.md) |
+| LRN-616 | Off-loop security-map rebuild opens a fail-open window | [LRN-616](LRN-616-async-refresh-fail-open-window.md) |
+| LRN-617 | Byte-identical AC tested with field spot-checks | [LRN-617](LRN-617-byte-identical-ac-spot-check.md) |
+| LRN-618 | Changelog Added bullet omits new public symbols | [LRN-618](LRN-618-changelog-public-names-missing.md) |
+| LRN-619 | JWT decode catches only base error, leaks 500 | [LRN-619](LRN-619-jwt-decode-library-errors-500.md) |
+| LRN-620 | Shared client_id mints userless tokens, merging identities | [LRN-620](LRN-620-shared-client-userless-token.md) |
+| LRN-621 | Synthetic user id satisfies IdP sign-in check | [LRN-621](LRN-621-synthetic-user-bypasses-signin-check.md) |
+| LRN-622 | Redteam fix changing binding or schema needs ruling | [LRN-622](LRN-622-security-redteam-fix-needs-ruling.md) |
+| LRN-623 | State-unchanged test passes vacuously, one route mutated | [LRN-623](LRN-623-unseeded-state-unchanged-test.md) |
+| LRN-624 | HUMAN GATE shipped on neighbouring ruling | [LRN-624](LRN-624-human-gate-needs-exact-ruling.md) |
+| LRN-625 | Docs cite a ruling that does not cover the change | [LRN-625](LRN-625-docs-cite-unnamed-ruling.md) |
+| LRN-626 | Binding or schema change shipped under open HUMAN GATE | [LRN-626](LRN-626-human-gate-pending-ruling-shipped.md) |
+| LRN-627 | Only newest addendum cited, base ruling URLs dropped | [LRN-627](LRN-627-base-ruling-url-uncited.md) |
+| LRN-628 | New refusal on existing path buried in Added bullet | [LRN-628](LRN-628-new-refusal-needs-upgrade-note.md) |
+| LRN-629 | HUMAN GATE fallback shipped without rejecting primary | [LRN-629](LRN-629-human-gate-fallback-not-licence.md) |
+| LRN-630 | Interim fail-closed code does not close a gated AC | [LRN-630](LRN-630-interim-failclosed-not-ruling.md) |
+| LRN-631 | Wave rewrote a ruled acceptance criterion to fit its code | [LRN-631](LRN-631-wave-rewrites-ruled-ac.md) |
+| LRN-632 | Interim fail-closed state does not close a HUMAN GATE | [LRN-632](LRN-632-interim-state-human-gate.md) |
+| LRN-633 | Metadata advertises a registration path a mode refuses | [LRN-633](LRN-633-advertised-path-refused-mode.md) |

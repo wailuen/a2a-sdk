@@ -49,7 +49,7 @@ from .credentials.encrypted_sqlite import EncryptedSqliteStore
 from .models.content_types import ContentModel, MarketBriefing, content_type_for
 from .observability import configure_logging, request_id_middleware
 from .observability.logging import configure_access_log_filter
-from .routes.agent_card import build_agent_card, compute_a2ui_enabled
+from .routes.agent_card import build_agent_card, card_emits, compute_a2ui_enabled
 from .sources import SourceAdapter
 from .tasks.memory import InMemoryTaskStore
 from .tasks.store import TaskStore
@@ -66,6 +66,9 @@ _SWEEP_INTERVAL_SECONDS = 60.0
 # connection string matching any of these points at a local emulator, never
 # production, so the DEV_MODE mismatch warning below would be a false alarm.
 _AZURITE_MARKERS = ("UseDevelopmentStorage=true", "devstoreaccount1", "127.0.0.1:10002")
+
+CLAUDE_CIMD_CLIENT_ID = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+CLAUDE_CIMD_REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
 
 logger = logging.getLogger(__name__)
 
@@ -141,19 +144,66 @@ class PageSecrets:
     here is logged. ``rebuild`` re-reads the store; the admin credential writes
     call it so a changed or deleted secret is seen on the next call (SI-6)."""
 
-    __slots__ = ("_build", "_values")
+    __slots__ = ("_build", "_values", "_failed", "_gen", "_settled_gen")
 
     def __init__(
         self, build: Callable[[], dict[str, str]] | None, initial: Mapping[str, str] | None = None
     ) -> None:
         self._build = build
         self._values: dict[str, str] = dict(initial or {})
+        self._failed = False
+        self._gen = 0
+        self._settled_gen = 0
+
+    def _settle(self, gen: int, values: dict[str, str] | None, exc: Exception | None) -> None:
+        # GH-297: only the newest rebuild may change state, so a slow older one
+        # can neither overwrite a newer map nor clear a newer failure.
+        if gen != self._gen:
+            return
+        self._settled_gen = gen
+        if exc is not None:
+            self._failed = True
+            logger.error("page secret rebuild failed error_type=%s", type(exc).__name__)
+            return
+        assert values is not None
+        self._values = values
+        self._failed = False
 
     def rebuild(self) -> None:
-        if self._build is not None:
-            self._values = self._build()
+        if self._build is None:
+            return
+        self._gen += 1
+        gen = self._gen
+        try:
+            values = self._build()
+        except Exception as exc:
+            self._settle(gen, None, exc)
+        else:
+            self._settle(gen, values, None)
+
+    async def rebuild_async(self) -> None:
+        """Rebuild off the event loop. Never raises: a failure marks the holder
+        failed until a later rebuild succeeds (GH-297)."""
+        build = self._build
+        if build is None:
+            return
+        self._gen += 1
+        gen = self._gen
+        try:
+            values = await asyncio.to_thread(build)
+        except Exception as exc:
+            self._settle(gen, None, exc)
+        else:
+            self._settle(gen, values, None)
 
     def values(self) -> Mapping[str, str]:
+        return self._values
+
+    def scan_values(self) -> Mapping[str, str] | None:
+        """The map for the call-time scan, or None while a rebuild has failed or
+        is still in flight (a pending rebuild counts as stale)."""
+        if self._failed or self._gen != self._settled_gen:
+            return None
         return self._values
 
     def __repr__(self) -> str:
@@ -722,6 +772,41 @@ class Agent:
                 "applies to every authorize flow."
             )
 
+    def _validate_assertion_settings(self) -> None:
+        settings = self.settings
+        if not settings.oauth_assertion_issuers:
+            return
+        for issuer in settings.oauth_assertion_issuers:
+            parse_idp_issuer(issuer, "AGENT_SDK_OAUTH_ASSERTION_ISSUERS")
+        if not any(d.strip() for d in settings.oauth_assertion_client_ids):
+            raise ValueError("AGENT_SDK_OAUTH_ASSERTION_CLIENT_IDS must not be empty.")
+        if settings.oauth_idp != "oidc":
+            # GH-294 ruling 7313399763: the shared Claude client id gets no code
+            # without IdP sign-in; say so at boot instead of at first connect.
+            logger.warning(
+                "AGENT_SDK_OAUTH_ASSERTION_ISSUERS is set and AGENT_SDK_OAUTH_IDP is not oidc: "
+                "/oauth/authorize refuses the Claude client id (unauthorized_client). "
+                "Claude.ai auto-connect still works; its browser sign-in needs AGENT_SDK_OAUTH_IDP=oidc."
+            )
+        if settings.oauth_assertion_allow_all_email_domains:
+            logger.warning(
+                "AGENT_SDK_OAUTH_ASSERTION_ALLOW_ALL_EMAIL_DOMAINS is set: any account "
+                "at a configured assertion issuer is admitted regardless of email domain."
+            )
+        elif not any(d.strip() for d in settings.oauth_assertion_email_domains):
+            raise ValueError(
+                "AGENT_SDK_OAUTH_ASSERTION_ISSUERS requires AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS, "
+                "or AGENT_SDK_OAUTH_ASSERTION_ALLOW_ALL_EMAIL_DOMAINS=true to admit every account."
+            )
+        from .auth.oidc import _import_jwt
+
+        try:
+            _import_jwt()
+        except ImportError:
+            raise ValueError(
+                "AGENT_SDK_OAUTH_ASSERTION_ISSUERS requires PyJWT: install agent-sdk[oauth-assertion]."
+            ) from None
+
     def _warn_single_replica_required(self) -> None:
         s = self.settings
         shared = (
@@ -790,6 +875,7 @@ class Agent:
 
         self._warn_single_replica_required()
         self._validate_idp_settings()
+        self._validate_assertion_settings()
         # GH-236 (SI-2): fixed-text boot checks run before any credential store opens.
         if self.mcp_skills not in (None, "tool", "prompts"):
             raise ValueError("mcp_skills must be None, 'tool' or 'prompts'")
@@ -813,6 +899,23 @@ class Agent:
         api_keys = ApiKeyStore(credential_store)
         bootstrap = BootstrapManager(api_keys)
         idp_on = settings.oauth_idp == "oidc"
+        assertion_on = bool(settings.oauth_assertion_issuers)
+        assertion_client_ids = frozenset(
+            c.strip() for c in settings.oauth_assertion_client_ids if c.strip()
+        )
+        static_clients = (
+            {
+                CLAUDE_CIMD_CLIENT_ID: {
+                    "client_id": CLAUDE_CIMD_CLIENT_ID,
+                    "client_name": "Claude",
+                    "redirect_uris": [CLAUDE_CIMD_REDIRECT_URI],
+                    "token_endpoint_auth_method": "none",
+                    "consented": False,
+                }
+            }
+            if assertion_on and CLAUDE_CIMD_CLIENT_ID in assertion_client_ids
+            else None
+        )
         oauth_store = OAuthTokenStore(
             credential_store,
             issuer=base_url,
@@ -821,6 +924,7 @@ class Agent:
             require_user=idp_on,
             refresh_reuse_window_seconds=settings.oauth_refresh_reuse_window_seconds,
             access_ttl_seconds=settings.oauth_access_ttl_seconds,
+            static_clients=static_clients,
         )
         auth = AuthRuntime(
             api_keys=api_keys,
@@ -910,9 +1014,7 @@ class Agent:
                     f"tool {vis_entry.name!r} is app-only but no Tier 1 tool "
                     "declares ui=; no page can call it"
                 )
-            if vis_entry.decl.ui is not None and vis_entry.decl.visibility == frozenset(
-                {"app"}
-            ):
+            if vis_entry.decl.ui is not None and vis_entry.app_only:
                 logger.warning(
                     "tool %s declares ui= and is app-only; the model cannot "
                     "open its page",
@@ -1158,6 +1260,16 @@ class Agent:
         app.state.oauth = oauth_store
         app.state.idp_rp = None
         app.state.idp_flows = None
+        app.state.id_jag = None
+        app.state.assertion_client_ids = assertion_client_ids
+        if assertion_on:
+            from .auth.id_jag import IdJagVerifier
+
+            app.state.id_jag = IdJagVerifier(
+                settings.oauth_assertion_issuers,
+                settings.oauth_assertion_email_domains,
+                allow_all_email_domains=settings.oauth_assertion_allow_all_email_domains,
+            )
         if idp_on:
             from .auth.oidc import IdpFlowStore, OidcConfig, OidcRelyingParty
 
@@ -1179,7 +1291,7 @@ class Agent:
         app.state.system_prompt = system_prompt
         app.state.inject_current_date = settings.inject_current_date
         app.state.timezone = settings.timezone
-        emits = [m for e in registry.all() for m in e.decl.emits_types]
+        emits = card_emits(registry)
         app.state.a2ui_enabled = compute_a2ui_enabled(allowed_components, emits)
         app.state.agent_card = build_agent_card(
             settings, registry, app.state.credential_fields,

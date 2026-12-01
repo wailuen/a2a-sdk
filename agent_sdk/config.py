@@ -36,10 +36,10 @@ _ISSUER_SETTING = "AGENT_SDK_OAUTH_IDP_ISSUER"
 _CONSUMERS_TENANT_GUID = "9188040d-6c67-4c5b-b112-36a304b66dad"
 
 
-def parse_idp_issuer(issuer: str) -> str | None:
+def parse_idp_issuer(issuer: str, setting: str = _ISSUER_SETTING) -> str | None:
     """Validate an OIDC issuer; return the Entra tenant GUID, or None for a non-Entra issuer.
 
-    Raises ValueError (naming the setting, never echoing the value) for a non-https
+    Raises ValueError (naming ``setting``, never echoing the value) for a non-https
     issuer, one with a query/fragment, or an Entra issuer that is not the
     single-tenant ``https://<login host>/<tenant GUID>/v2.0`` form.
     """
@@ -47,25 +47,25 @@ def parse_idp_issuer(issuer: str) -> str | None:
         parsed = urlparse(issuer)
         host = (parsed.hostname or "").lower()
     except ValueError:
-        raise ValueError(f"{_ISSUER_SETTING} is not a valid URL") from None
+        raise ValueError(f"{setting} is not a valid URL") from None
     if parsed.scheme != "https" or not host:
-        raise ValueError(f"{_ISSUER_SETTING} must be an https:// URL")
+        raise ValueError(f"{setting} must be an https:// URL")
     if parsed.query or parsed.fragment or "?" in issuer or "#" in issuer:
-        raise ValueError(f"{_ISSUER_SETTING} must not contain a query or fragment")
+        raise ValueError(f"{setting} must not contain a query or fragment")
     if host not in _ENTRA_LOGIN_HOSTS:
         return None
     if host == "sts.windows.net":
         raise ValueError(
-            f"{_ISSUER_SETTING} must be a v2.0 Entra issuer; the v1 sts.windows.net issuer is not supported"
+            f"{setting} must be a v2.0 Entra issuer; the v1 sts.windows.net issuer is not supported"
         )
     segments = [seg for seg in parsed.path.split("/") if seg]
     if len(segments) != 2 or segments[1] != "v2.0" or parsed.path.endswith("/"):
         raise ValueError(
-            f"{_ISSUER_SETTING} must be https://<login host>/<tenant GUID>/v2.0"
+            f"{setting} must be https://<login host>/<tenant GUID>/v2.0"
         )
     if not _GUID_RE.fullmatch(segments[0]) or segments[0].lower() == _CONSUMERS_TENANT_GUID:
         raise ValueError(
-            f"{_ISSUER_SETTING} must name one tenant by GUID; "
+            f"{setting} must name one tenant by GUID; "
             "common, organizations, consumers and domain names are not supported"
         )
     return segments[0].lower()
@@ -247,6 +247,20 @@ class BaseAgentSettings(BaseSettings):
     )
     oauth_idp_allow_all_issuer_users: bool = Field(
         default=False, alias="AGENT_SDK_OAUTH_IDP_ALLOW_ALL_ISSUER_USERS"
+    )
+    # ── ID-JAG assertion grant at /oauth/token (GH-294). Off unless issuers set. ──
+    oauth_assertion_issuers: list[str] = Field(
+        default_factory=list, alias="AGENT_SDK_OAUTH_ASSERTION_ISSUERS"
+    )
+    oauth_assertion_client_ids: list[str] = Field(
+        default_factory=lambda: ["https://claude.ai/oauth/mcp-oauth-client-metadata"],
+        alias="AGENT_SDK_OAUTH_ASSERTION_CLIENT_IDS",
+    )
+    oauth_assertion_email_domains: list[str] = Field(
+        default_factory=list, alias="AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS"
+    )
+    oauth_assertion_allow_all_email_domains: bool = Field(
+        default=False, alias="AGENT_SDK_OAUTH_ASSERTION_ALLOW_ALL_EMAIL_DOMAINS"
     )
     max_turns: int = Field(default=20, alias="AGENT_SDK_MAX_TURNS")
     final_summary: bool = Field(default=True, alias="AGENT_SDK_FINAL_SUMMARY")

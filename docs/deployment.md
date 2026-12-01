@@ -298,6 +298,21 @@ a client dodge the per-IP rate limit.
 Note: `/mcp/` (trailing slash) is already served without a redirect, so no
 gateway setting is needed for it.
 
+## Claude.ai auto-connect (ID-JAG, GH-294)
+
+Optional. It lets Claude.ai connect a user without the consent click, through Enterprise Managed Auth.
+
+1. Install the extra: `pip install "agent-sdk[oauth-assertion]"`.
+2. Set `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` to the issuer URL Claude shows for your organization (for example `https://identity.anthropic.com/issuers/<id>`).
+3. Set `AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS` to your email domains. Without it, boot fails unless you set `AGENT_SDK_OAUTH_ASSERTION_ALLOW_ALL_EMAIL_DOMAINS=true`.
+4. Redeploy with one replica (the single-use token store is in memory).
+5. In Claude.ai, remove the connector and add it again. Choose "Use Claude's published identity".
+6. Check the connection with a real Claude.ai account before you rely on it.
+
+The Entra path is untested. There is no express admin setup.
+
+If Claude.ai uses the browser sign-in instead (the same Claude client id), it works only with `AGENT_SDK_OAUTH_IDP=oidc`. With IdP sign-in off, `/oauth/authorize` refuses that client id, even for an admin.
+
 ## Key rotation
 
 `python -m agent_sdk rotate-master-key` — offline only (refuses while

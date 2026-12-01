@@ -1,41 +1,62 @@
-# SDK issue candidates — w077 (2026-11-30)
+# SDK issue candidates — w078 (2026-12-01)
 
-These critical/high findings from wave w077 are classified as
+These critical/high findings from wave w078 are classified as
 SDK-level. Status is re-checked against the final tree: fixed-in-wave candidates were
 already fixed by this wave; run `/sdk-issue-scan` on the still-open ones to file them on
 `wailuen/a2a-sdk`. One confirmation per filing — nothing is filed automatically.
 
-## Candidate 1: The page-secrets holder is always filled with the full map of decrypted credential-store values, even when no tool declares ui= or when AGENT_SDK_MCP_APPS=off. Those secrets then stay in memory on app.state.page_secrets for the life of the process. Because the rebuild function is None in that case, a deleted or rotated secret is never dropped. This goes beyond the recorded SI-4 exception and contradicts DESIGN.md. Fix: seed the holder only when a ui= tool exists and MCP Apps is on; otherwise leave it empty. Add a test for the no-ui= case.
+## Candidate 1: The page secret map rebuild now runs off the event loop. Between store.set and the end of the rebuild, scan_values() returned the old map, so a tool call carrying the just-written secret could pass the scan with _meta attached. This broke the GH-291 fail-closed rule. The working tree now has a _settled_gen field, which looks like the fix; confirm a pending rebuild counts as stale and a test holds the build mid-flight.
 - Severity: high
 - Component: security
 - File: agent_sdk/app.py
 - Status: fixed-in-wave
-- Rationale: SDK internals (app boot, credential store handling) keep decrypted secrets in memory with no consumer. This is an SDK security defect, not agent code.
+- Rationale: SDK internal: the page-secret scan in agent_sdk/app.py guards secret leaks on the MCP tool path. Lesson: an awaited off-loop refresh of a security map must fail closed until it settles.
 
-## Candidate 2: When a ToolResult wraps a DeferredResult (directly or inside a Reusable), the SDK unwraps the ToolResult only after the deferred check has run. The deferred handle is never awaited, so the tool's real work never runs. MCP tools/call returns isError:false with the text 'DeferredResult(handle=<coroutine ...>)', and the A2A model messages also hold that text. The loop's own deferred check (near loop.py:1828) misses this case too. Fix: refuse a DeferredResult/ToolResult value in ToolResult.__post_init__, or unwrap before every deferred check; add MCP and A2A tests.
+## Candidate 2: The GH-298 test for an agent with no visibility set spot-checked a few agent card fields, not the byte-identical card the acceptance rule asks for. The working tree now compares JSON dumps against a reference, so this looks fixed. Confirm the reference uses the old emits expression and covers a Tier 2 emitter.
 - Severity: high
-- Component: sdk/loop
-- File: agent_sdk/agent/registry.py
-- Status: fixed-in-wave (ToolResult.__post_init__ refuses a DeferredResult or ToolResult value, also inside a Reusable; tests/test_gh291_page_data.py::test_tool_result_refuses_deferred_value)
-- Rationale: Bug in the SDK tool registry and agent loop (ToolResult/DeferredResult handling) that leaks internal text onto the MCP and A2A wire and silently drops tool work.
+- Component: protocol/a2a
+- File: tests/test_gh298_card_app_only_emits.py
+- Status: fixed-in-wave (tests/test_gh298_card_app_only_emits.py:142 compares the full card JSON)
+- Rationale: SDK test of the agent card wire. Lesson: a byte-identical requirement needs a serialized comparison to a reference built the old way.
 
-## Candidate 3: The regression test for LRN-428 (an owner at its session cap must never evict another caller's sessions) no longer proves anything. Since GH-293, a request with an evicted session id brings it back, and the test sends that request before it checks the session table. With eviction stubbed out to do nothing, the test still passes. Fix: check table membership for every foreign id before any request that can revive it. Also add a GH-293 case where the owner revives its own evicted id at the global cap.
+## Candidate 3: The ID-JAG assertion decode caught only PyJWTError. A header alg that does not match the key type of the named kid made PyJWT raise TypeError, so the unauthenticated /oauth/token route returned 500 instead of invalid_grant. The working tree now catches (PyJWTError, TypeError, ValueError) in id_jag.py. Check that oidc.py validate_id_token_claims got the same guard and that alg/key mismatch test cases exist.
+- Severity: high
+- Component: protocol/oauth
+- File: agent_sdk/auth/id_jag.py
+- Status: fixed-in-wave
+- Rationale: SDK OAuth token route (agent_sdk/auth/id_jag.py, agent_sdk/auth/oidc.py). Lesson: a JWT decode on an unauthenticated route must map every library exception to the protocol error.
+
+## Candidate 4: With IdP sign-in off, the pre-registered shared Claude client made every admin-approved authorization_code connection share one identity binding. Tasks, rate limits and admission were then shared across unrelated Claude users. The working tree now refuses that client at /oauth/authorize when IdP sign-in is off (_static_client_refused), which removes the shared binding but is not yet ruled on.
+- Severity: high
+- Component: security
+- File: agent_sdk/app.py
+- Status: resolved-by-ruling (https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7313399763: refusal ratified, per-connection key rejected, boot warning added in agent_sdk/app.py)
+- Rationale: SDK identity binding for OAuth clients. Lesson: a client id shared by every user of a platform must never mint tokens with no user.
+
+## Candidate 5: An earlier fix put a synthetic consent:<random> user on admin-approved Claude client tokens. That passed the no_user check in OAuthTokenStore.rotate_refresh, so tokens kept refreshing after IdP sign-in was switched on, bypassing the IdP role gate. The current tree no longer has the consent: prefix in oauth.py, so this looks superseded by the refusal. Keep the lesson.
+- Severity: high
+- Component: security
+- File: agent_sdk/routes/oauth.py
+- Status: fixed-in-wave
+- Rationale: SDK OAuth token store and authorize route. Lesson: a synthetic user id used to separate owners must never satisfy a 'signed in at the IdP' check.
+
+## Candidate 6: The GH-295 test that a refused MCP request leaves the deny set unchanged checked ids that were never denied, and only covered POST 400, not GET 429. The working tree now seeds the deny set and snapshots it, so this looks partly fixed. Confirm the GET 429 path and the global stream cap each have a mutation check.
 - Severity: high
 - Component: protocol/mcp
-- File: tests/test_gh201_mcp_session_sharing.py
-- Status: fixed-in-wave (membership asserted before any request; tests/test_gh201_mcp_session_sharing.py::test_reviving_owner_session_at_cap_never_evicts_other_identity added)
-- Rationale: SDK test guarding MCP session eviction rules in agent_sdk/routes/mcp.py has become toothless, so an SDK protocol regression could ship unnoticed.
-
-## Candidate 4: The GH-291 requirement asks for a test proving that a tool returning ToolResult gives the same output as a plain return on A2A, AG-UI, A2UI, admin Try and the commitments executor. Only A2A, AG-UI and admin Try are tested. No test covers an A2UI-negotiated request or a commitment fired for a ToolResult tool, and agent_sdk/contrib/commitments/executor.py was listed as changed but has no diff. Fix: add one parity test for A2UI and one for the commitments executor, and assert that 'ToolResult(' and the page marker never appear.
-- Severity: high
-- Component: sdk/loop
-- File: tests/test_gh291_page_data.py
-- Status: fixed-in-wave (tests/test_gh291_page_data.py::test_a2ui_output_identical_for_wrapper_and_plain and ::test_commitments_executor_identical_for_wrapper_and_plain)
-- Rationale: Missing SDK test coverage for how the new ToolResult wrapper behaves on SDK surfaces (A2UI delivery and the contrib commitments executor). This is SDK code coverage, not agent code.
-
-## Candidate 5: test_boot_warning_ui_tool_app_only fails when run on its own. It listens with the default pytest log capture around build_app(). When it is the first test to build an app, configure_logging() turns off log propagation for agent_sdk partway through, so the warning never reaches the capture. It passes only when an earlier test already set up logging. Fix: use capture_agent_sdk_logs from tests/_log_capture.py (or the sdk_caplog fixture) around build_app().
-- Severity: critical
-- Component: sdk/build
-- File: tests/test_gh289_tool_visibility.py
+- File: tests/test_gh295_revive_after_checks.py
 - Status: fixed-in-wave
-- Rationale: Order-dependent failure in the SDK's own test suite, caused by the SDK's boot-time logging setup. It breaks the SDK test gate when tests run alone or in a different order.
+- Rationale: SDK test for the MCP session route. Lesson: a 'state unchanged' test must seed the state so it can fail, and must cover every route the rule names.
+
+## Candidate 7: GH-294 still has no developer ruling on how to separate connections of the shared Claude client. The code ships an interim refusal: with IdP sign-in off, GET and POST /oauth/authorize answer unauthorized_client for the Claude client id. Side effect: with the assertion grant on, the server also advertises client_id_metadata_document_supported, so a Claude.ai browser connect that picks that route is refused where it used to work through dynamic registration and an admin key. This blocks the v0.32.0 release until ruled.
+- Severity: high
+- Component: protocol/oauth
+- File: agent_sdk/routes/oauth.py
+- Status: resolved-by-ruling (https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7313399763: refusal ratified, per-connection key rejected, boot warning added in agent_sdk/app.py)
+- Rationale: Open SDK design decision in the OAuth authorize route that changes the identity binding and connector behavior. Needs a ruling, not a code fix.
+
+## Candidate 8: With AGENT_SDK_OAUTH_ASSERTION_ISSUERS set and IdP sign-in off, the server metadata says client_id_metadata_document_supported=true and pre-registers the Claude client id, but /oauth/authorize refuses that id. A Claude.ai connector that prefers the metadata document route may fail and never fall back to dynamic registration. Not yet probed live. Suggest a boot warning or refusal for this setting mix, plus a live Claude.ai add-connector test before release.
+- Severity: high
+- Component: protocol/mcp
+- File: agent_sdk/routes/oauth.py
+- Status: resolved-by-ruling (https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7313399763: refusal ratified, per-connection key rejected, boot warning added in agent_sdk/app.py)
+- Rationale: MCP connector OAuth flow: a feature flag advertises a registration path that is refused in one deployment mode.

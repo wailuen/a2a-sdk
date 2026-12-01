@@ -31,6 +31,7 @@ dependencies = [
 azure = ["azure-data-tables>=12.5", "azure-identity>=1.15"]
 obo = ["msal>=1.26"]
 oidc = ["PyJWT[crypto]>=2.8"]
+oauth-assertion = ["PyJWT[crypto]>=2.8"]
 openai = ["openai>=1.0"]
 dev = [
     "pytest>=8.0",
