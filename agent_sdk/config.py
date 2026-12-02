@@ -8,12 +8,14 @@ for parity with the reference agents.
 
 from __future__ import annotations
 
+import json
 import re
-from typing import Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from .common.json_strict import loads_strict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 
@@ -249,14 +251,14 @@ class BaseAgentSettings(BaseSettings):
         default=False, alias="AGENT_SDK_OAUTH_IDP_ALLOW_ALL_ISSUER_USERS"
     )
     # ── ID-JAG assertion grant at /oauth/token (GH-294). Off unless issuers set. ──
-    oauth_assertion_issuers: list[str] = Field(
+    oauth_assertion_issuers: Annotated[list[str], NoDecode] = Field(
         default_factory=list, alias="AGENT_SDK_OAUTH_ASSERTION_ISSUERS"
     )
-    oauth_assertion_client_ids: list[str] = Field(
+    oauth_assertion_client_ids: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["https://claude.ai/oauth/mcp-oauth-client-metadata"],
         alias="AGENT_SDK_OAUTH_ASSERTION_CLIENT_IDS",
     )
-    oauth_assertion_email_domains: list[str] = Field(
+    oauth_assertion_email_domains: Annotated[list[str], NoDecode] = Field(
         default_factory=list, alias="AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS"
     )
     oauth_assertion_allow_all_email_domains: bool = Field(
@@ -355,6 +357,33 @@ class BaseAgentSettings(BaseSettings):
     a2ui_allowed_components: list[str] | None = Field(
         default=None, alias="AGENT_SDK_A2UI_ALLOWED_COMPONENTS"
     )
+
+    @field_validator(
+        "oauth_assertion_issuers",
+        "oauth_assertion_client_ids",
+        "oauth_assertion_email_domains",
+        mode="before",
+    )
+    @classmethod
+    def _split_assertion_list(cls, value: Any, info: ValidationInfo) -> Any:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text.startswith("["):
+            env_name = (
+                cls.model_fields[info.field_name].alias if info.field_name else "setting"
+            )
+            try:
+                parsed = loads_strict(text)
+            except json.JSONDecodeError:
+                parsed = None
+            if not isinstance(parsed, list) or not all(isinstance(i, str) for i in parsed):
+                raise ValueError(
+                    f"{env_name} must be a JSON list of strings, a plain value "
+                    "or a comma-separated value"
+                )
+            return [i.strip() for i in parsed if i.strip()]
+        return [i.strip() for i in text.split(",") if i.strip()]
 
     @field_validator("timezone")
     @classmethod

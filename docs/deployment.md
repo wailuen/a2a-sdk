@@ -303,7 +303,7 @@ gateway setting is needed for it.
 Optional. It lets Claude.ai connect a user without the consent click, through Enterprise Managed Auth.
 
 1. Install the extra: `pip install "agent-sdk[oauth-assertion]"`.
-2. Set `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` to the issuer URL Claude shows for your organization (for example `https://identity.anthropic.com/issuers/<id>`).
+2. Set `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` to the issuer URL Claude shows for your organization (for example `https://identity.anthropic.com/issuers/<id>`). A plain value, a comma-separated value (`a,b`) or a JSON list (`["a","b"]`) all work for this and the two settings below.
 3. Set `AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS` to your email domains. Without it, boot fails unless you set `AGENT_SDK_OAUTH_ASSERTION_ALLOW_ALL_EMAIL_DOMAINS=true`.
 4. Redeploy with one replica (the single-use token store is in memory).
 5. In Claude.ai, remove the connector and add it again. Choose "Use Claude's published identity".

@@ -145,6 +145,7 @@
 | C-152 | card_emits(registry) (app-only-filtered emits list beside C-086 compute_a2ui_enabled, GH-298) | agent_sdk/routes/agent_card.py | present |
 | C-153 | _commit_revived_session (peek-then-commit sealed MCP session revival, extends C-054/C-140, GH-295) | agent_sdk/routes/mcp.py | present |
 | C-154 | host_in_domain_suffix(host, domains, *, allow_apex) (dot-boundary hostname suffix matcher) | agent_sdk/common/http.py | present |
+| C-155 | PlainOrJsonStrList: NoDecode list[str] setting parser (JSON list via C-040 loads_strict, plain value, or comma-separated; trims, drops empties, fixed-text error naming the setting, SI-2; GH-299; CORS_ORIGINS stays JSON-only on purpose) | agent_sdk/config.py | present |
 
 ## Descriptions
 

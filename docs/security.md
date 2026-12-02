@@ -40,6 +40,15 @@ consumes it atomically. There is no open-until-first-key window.
   in the current process, so on other workers a revoked user's access token
   stays valid for up to this lifetime. Keep the 3600 default for Claude.ai
   connectors.
+- Operator revoke (`DELETE /admin/api/oauth/identities/{user}`, GH-300): the
+  list shows assertion-grant users as `access_only: true` (no refresh family).
+  The route takes every user key, including `<iss>#<sub>` with `/` and `#`
+  (URL-encode it). Revoke ends that user's current access tokens and refresh
+  families on this replica only. It does not keep the user out: Claude.ai can
+  mint a new access token right away with a new assertion. To keep someone out,
+  remove their email domain from `AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS`, or
+  remove them at Claude or the IdP. Access tokens live per replica, so other
+  replicas keep honouring theirs until they expire.
 - Refresh tokens are single-use and rotate; reuse revokes the whole token
   family, with one bounded exception (GH-282, ruling https://github.com/wailuen/a2a-sdk/issues/282#issuecomment-7232997319).
   Claude.ai refreshes in parallel when an access token expires, so a repeat of
@@ -113,7 +122,7 @@ Off by default (`AGENT_SDK_OAUTH_IDP=none`). With `oidc`:
 
 ### ID-JAG assertion grant (Claude.ai auto-connect, GH-294)
 
-Off by default. Set `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` (exact https issuer URLs; no query or fragment; a `#` is refused) to turn it on. It is independent of `AGENT_SDK_OAUTH_IDP`. Install `agent-sdk[oauth-assertion]` (PyJWT); boot fails with a fixed message if it is missing.
+Off by default. Set `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` (exact https issuer URLs; no query or fragment; a `#` is refused) to turn it on. The three list settings (`_ISSUERS`, `_CLIENT_IDS`, `_EMAIL_DOMAINS`) take a plain value, a comma-separated value (`a,b`) or a JSON list (`["a","b"]`); items are trimmed and empty items dropped, and a value starting with `[` that is not a JSON list of strings fails boot with a message that names the setting and not the value. An empty `_CLIENT_IDS` is refused at boot. It is independent of `AGENT_SDK_OAUTH_IDP`. Install `agent-sdk[oauth-assertion]` (PyJWT); boot fails with a fixed message if it is missing.
 
 - `/oauth/token` accepts `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` with an ID-JAG assertion (`typ` `oauth-id-jag+jwt`) plus `client_id` and `resource`. The answer is an access token with `expires_in` and no refresh token. AS metadata adds the grant and `client_id_metadata_document_supported: true`. There is no general client metadata document fetching: only the client ids in `AGENT_SDK_OAUTH_ASSERTION_CLIENT_IDS` (default `https://claude.ai/oauth/mcp-oauth-client-metadata`) are accepted, and the Claude id is pre-registered with the redirect `https://claude.ai/api/mcp/auth_callback` only.
 - Client authentication is the same check the code and refresh grants use (`_authenticate_client`); its error is returned unchanged. A client id outside the list gets `invalid_grant`. A `resource` outside the accepted audiences gets `invalid_target`.
@@ -122,6 +131,7 @@ Off by default. Set `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` (exact https issuer URLs
 - **Who is admitted.** Every issuer needs an `email` in `AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS` (exact match on the lowercased part after the last `@`; no suffix or subdomain match), or the explicit opt-out `AGENT_SDK_OAUTH_ASSERTION_ALLOW_ALL_EMAIL_DOMAINS=true` (logs a warning at boot). Enabling the grant with neither fails boot. For an issuer that is not a Claude issuer the `email_verified` claim must also be the boolean `true`.
 - **Identity.** Claude issuers: user `claude:<lowercase email>`, label the email. Other issuers: user `<iss>#<sub>`. Because `#` is refused in an issuer, two different `(iss, sub)` pairs never give the same key and no such key starts with `claude:`. An IdP browser sign-in whose user id starts with `claude:` or contains `#` is refused, so the two paths never share a key on the same client. `roles` and `groups` are `None`: tools with `require_role=` or `require_group=` refuse these callers.
 - **Claude client without IdP sign-in.** The Claude client id is shared by every Claude user, so with IdP sign-in off it has no user to keep one connection apart from another. `GET` and `POST /oauth/authorize` therefore refuse it (redirect with `error=unauthorized_client`, no code), even with a valid admin key or one-time consent. Its browser flow works only with `AGENT_SDK_OAUTH_IDP=oidc`, where each token carries the signed-in user. A shared `(oauth, client_id)` binding would let one Claude user see another's tasks, MCP sessions and stream slots. The identity binding and the refresh-row schema are unchanged. Boot logs a warning when `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` is set and `AGENT_SDK_OAUTH_IDP` is not `oidc`. Claude.ai may then pick the Claude client id for its browser connect and be refused rather than fall back to dynamic registration; this is accepted (ruling https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7313399763).
+- **Revoke (GH-300).** Assertion-grant users appear in `GET /admin/api/oauth/identities` (`access_only: true`, `families: 0`) and can be revoked there. Revoke ends current access tokens only: Claude.ai can mint a new one right away with a new assertion. To keep someone out, remove their email domain from `AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS`, or remove them at Claude or the IdP. Access tokens live per replica. Ruling: https://github.com/wailuen/a2a-sdk/issues/300#issuecomment-7349899276.
 - **Limits.** The jti store is in memory (single replica; a restart forgets it, so a replay inside the assertion lifetime works after a restart). It holds 10,000 entries and refuses new grants when full; it never evicts a live jti. Access tokens from this grant are not tied to a refresh family: revoking the user drops tokens held in this process, and they expire on their own (`AGENT_SDK_OAUTH_ACCESS_TTL_SECONDS`). There is no express admin setup (`ema_issuer:manage`). The Entra path is untested. One live Claude.ai test is required before a release that changes this code.
 - Decision record: ADR-003 addendum. Rulings: https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7273986382 (the grant), https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7279973002 (pre-registered Claude client), https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7294987897 (email_verified and IdP key separation).
 

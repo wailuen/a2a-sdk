@@ -350,15 +350,20 @@ async def list_oauth_identities(request: Request) -> dict[str, Any]:
     return {"identities": identities, "count": len(identities)}
 
 
-@router.delete("/admin/api/oauth/identities/{user}", dependencies=[Depends(require_admin)])
+@router.delete("/admin/api/oauth/identities/{user:path}", dependencies=[Depends(require_admin)])
 async def revoke_oauth_identity(user: str, request: Request) -> dict[str, Any]:
-    revoked = request.app.state.oauth.revoke_user(user)
+    revoked, access_tokens = request.app.state.oauth.revoke_user_counts(user)
     flows = getattr(request.app.state, "idp_flows", None)
     if flows is not None:
         flows.drop_user(user)
     safe_user = sanitize_text(user, max_len=256)
-    logger.warning("oauth user revoked by admin user=%s families=%d", safe_user, revoked)
-    return {"user": safe_user, "revoked": revoked}
+    logger.warning(
+        "oauth user revoked by admin user=%s families=%d access_tokens=%d",
+        safe_user,
+        revoked,
+        access_tokens,
+    )
+    return {"user": safe_user, "revoked": revoked, "access_tokens": access_tokens}
 
 
 # ── overview ──

@@ -78,7 +78,7 @@ async def test_admin_list_and_revoke_endpoints(client, caplog):
     with caplog.at_level(logging.INFO, logger="agent_sdk"):
         d = await client.delete(f"/admin/api/oauth/identities/{quote('t1:alice', safe='')}")
     assert d.status_code == 200
-    assert d.json() == {"user": "t1:alice", "revoked": 1}
+    assert d.json() == {"user": "t1:alice", "revoked": 1, "access_tokens": 1}
     assert a["refresh_token"] not in caplog.text and a["access_token"] not in caplog.text
     assert store.rotate_refresh(a["refresh_token"], client_id="c1") is None
 

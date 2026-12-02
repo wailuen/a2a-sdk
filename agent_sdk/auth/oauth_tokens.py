@@ -192,6 +192,7 @@ class _AccessToken:
     pair_id: str = ""
     roles: frozenset[str] | None = field(default=None, repr=False)
     groups: frozenset[str] | None = field(default=None, repr=False)
+    issued_at: float = 0.0
 
 
 def verify_pkce_s256(code_verifier: str, code_challenge: str) -> bool:
@@ -527,6 +528,7 @@ class OAuthTokenStore:
             pair_id=pair_id,
             roles=roles,
             groups=groups,
+            issued_at=now,
         )
         while len(self._access) > _MAX_ACCESS_TOKENS:
             self._access.popitem(last=False)
@@ -875,8 +877,9 @@ class OAuthTokenStore:
         return out
 
     def list_identities(self) -> list[dict[str, Any]]:
-        """Per-user summaries of live refresh families. Carries no token
-        values and no hashes."""
+        """Per-user summaries of live refresh families, plus users holding only
+        a live in-memory access token (assertion grant, GH-300). Carries no
+        token values and no hashes."""
         now = _now()
         users: dict[str, dict[str, Any]] = {}
         for _, record in self._user_records():
@@ -902,23 +905,57 @@ class OAuthTokenStore:
             if row["earliest_created"] is None or created < row["earliest_created"]:
                 row["earliest_created"] = created
             row["latest_expiry"] = max(row["latest_expiry"], expiry)
-        return [
-            {
-                "user": row["user"],
+        refresh_users = set(users)
+        access_users: dict[str, dict[str, Any]] = {}
+        for rec in list(self._access.values()):
+            if not rec.user or rec.user in refresh_users or rec.expires_at <= now:
+                continue
+            arow = access_users.setdefault(
+                rec.user,
+                {
+                    "user": rec.user,
+                    "client_ids": set(),
+                    "earliest_created": rec.issued_at,
+                    "latest_expiry": 0.0,
+                },
+            )
+            arow["client_ids"].add(rec.client_id)
+            arow["earliest_created"] = min(arow["earliest_created"], rec.issued_at)
+            arow["latest_expiry"] = max(arow["latest_expiry"], rec.expires_at)
+        out: dict[str, dict[str, Any]] = {}
+        for user, row in users.items():
+            out[user] = {
+                "user": user,
                 "client_ids": sorted(row["client_ids"]),
                 "families": len(row["families"]),
+                "access_only": False,
                 "earliest_created": row["earliest_created"],
                 "latest_expiry": row["latest_expiry"],
             }
-            for row in sorted(users.values(), key=lambda r: r["user"])
-        ]
+        for user, arow in access_users.items():
+            out[user] = {
+                "user": user,
+                "client_ids": sorted(arow["client_ids"]),
+                "families": 0,
+                "access_only": True,
+                "earliest_created": arow["earliest_created"],
+                "latest_expiry": arow["latest_expiry"],
+            }
+        return [out[u] for u in sorted(out)]
 
     def revoke_user(self, user: str) -> int:
+        """Revoke every refresh family for ``user``; returns the family count.
+        See ``revoke_user_counts``."""
+        return self.revoke_user_counts(user)[0]
+
+    def revoke_user_counts(self, user: str) -> tuple[int, int]:
         """Revoke every refresh family for ``user`` and drop their access
-        tokens and unredeemed auth codes held by this process. Returns the number of families revoked.
+        tokens and unredeemed auth codes held by this process. Returns
+        ``(families revoked, access tokens dropped)``.
         Access tokens live in memory per process (GH-162): other workers keep
         honouring theirs until they expire."""
         families: set[str] = set()
+        dropped = {h for h, rec in self._access.items() if rec.user == user}
         for token_hash, record in self._user_records():
             if record.get("user") != user:
                 continue
@@ -927,13 +964,13 @@ class OAuthTokenStore:
         for family_id in families:
             if family_id:
                 self.revoke_family(family_id)
-        for token_hash in [h for h, rec in self._access.items() if rec.user == user]:
+        for token_hash in dropped:
             self._access.pop(token_hash, None)
         # Unredeemed auth codes would otherwise mint a fresh family after the
         # revoke (w047 RT-001).
         for code_hash in [h for h, rec in self._codes.items() if rec.user == user]:
             self._codes.pop(code_hash, None)
-        return len(families)
+        return len(families), len(dropped)
 
     # ── verification (TokenVerifier protocol) ──
 

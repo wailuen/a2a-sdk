@@ -6,6 +6,17 @@ internals, `contrib/`) may change in minors with notice here.
 
 ## [Unreleased]
 
+### Added
+- GH-300: `OAuthTokenStore.revoke_user_counts(user) -> tuple[int, int]` returns the family count and the access token count removed. The internal access token record gains an `issued_at` field.
+- GH-300: admin responses gain `access_only` (identities list) and `access_tokens` (revoke).
+
+### Fixed
+- GH-299: `AGENT_SDK_OAUTH_ASSERTION_ISSUERS`, `AGENT_SDK_OAUTH_ASSERTION_CLIENT_IDS` and `AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS` now accept a plain value, a comma-separated value or a JSON list, from the environment and from `.env`. A bare issuer URL used to fail boot with a settings error although the docs showed it. Items are trimmed and empty items dropped; an empty `AGENT_SDK_OAUTH_ASSERTION_CLIENT_IDS` is `[]` and boot refuses it. A value starting with `[` that is not a JSON list of strings fails boot with a message that names the setting and not the value. No other setting changes how it parses (`CORS_ORIGINS` still needs JSON). Ruling: https://github.com/wailuen/a2a-sdk/issues/299. Issue: https://github.com/wailuen/a2a-sdk/issues/299. Files: `agent_sdk/config.py`, `pyproject.toml`, `docs/deployment.md`, `docs/security.md`, `DESIGN.md`, `template/.env.example`. Tests: `tests/test_gh299_assertion_list_settings.py`.
+- GH-300: `GET /admin/api/oauth/identities` now lists users who hold only a live access token (Claude.ai assertion grant), with `access_only: true` and `families: 0`; refresh users carry `access_only: false`. `DELETE /admin/api/oauth/identities/{user:path}` now matches user keys with `/` and `#` (`<iss>#<sub>`) and its response adds `access_tokens`. New `OAuthTokenStore.revoke_user_counts(user)`; `revoke_user` still returns the family count. The console shows `access only` and counts both in its toast. Revoke ends current tokens only; to keep someone out, remove their email domain from `AGENT_SDK_OAUTH_ASSERTION_EMAIL_DOMAINS` or remove them at Claude or the IdP. Access tokens live per replica, so revoke on each replica. Ruling: https://github.com/wailuen/a2a-sdk/issues/300#issuecomment-7349899276. Issue: https://github.com/wailuen/a2a-sdk/issues/300. Tests: `tests/test_gh300_assertion_user_admin.py`. Files: agent_sdk/auth/oauth_tokens.py, agent_sdk/routes/admin.py, agent_sdk/console/static/console.js, tests/test_gh163_revoke_user.py, docs/security.md, DESIGN.md.
+
+### Upgrade notes
+- GH-299: the floor rose to `pydantic-settings>=2.7` (`NoDecode` first shipped in 2.7.0). An install pinned to 2.2 through 2.6 must upgrade it.
+
 ## [0.32.0] — 2026-12-01
 
 Commits since v0.31.0: cf65c62 fix: w078 GitHub issues GH-294..298; 15bac3d archive w078; plus the w078 plan and the release-gate findings note.

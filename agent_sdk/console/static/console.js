@@ -544,7 +544,7 @@ async function renderSignedInUsers(pane, ctx) {
       revokeBtn.addEventListener("click", async () => {
         try {
           const res = await api(`/admin/api/oauth/identities/${encodeURIComponent(u.user)}`, { method: "DELETE" });
-          ctx.toast(`Revoked ${res.revoked} session(s) for ${u.user}.`, "ok");
+          ctx.toast(`Revoked ${res.revoked} session(s) and ${res.access_tokens || 0} access token(s) for ${u.user}.`, "ok");
           await refresh();
         } catch (err) {
           if (!ctx.onAuthError(err)) ctx.toast(String(err.message || err), "err");
@@ -555,7 +555,7 @@ async function renderSignedInUsers(pane, ctx) {
         null,
         el("td", { class: "mono" }, u.user),
         el("td", { class: "mono dim" }, (u.client_ids || []).join(", ")),
-        el("td", null, String(u.families)),
+        el("td", null, u.access_only ? "access only" : String(u.families)),
         el("td", { class: "dim" }, fmtTime(u.earliest_created)),
         el("td", { class: "dim" }, fmtTime(u.latest_expiry)),
         el("td", null, revokeBtn)

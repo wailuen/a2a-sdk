@@ -630,3 +630,4 @@ Entries ordered by LRN number.
 | LRN-631 | Wave rewrote a ruled acceptance criterion to fit its code | [LRN-631](LRN-631-wave-rewrites-ruled-ac.md) |
 | LRN-632 | Interim fail-closed state does not close a HUMAN GATE | [LRN-632](LRN-632-interim-state-human-gate.md) |
 | LRN-633 | Metadata advertises a registration path a mode refuses | [LRN-633](LRN-633-advertised-path-refused-mode.md) |
+| LRN-634 | Each GH changelog entry needs its own Files and Added lines | [LRN-634](LRN-634-changelog-per-issue-files-added.md) |
