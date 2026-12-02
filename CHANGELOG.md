@@ -6,6 +6,12 @@ internals, `contrib/`) may change in minors with notice here.
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-03
+
+Commits since v0.32.0: 86ad84a fix: w079 GitHub issues GH-299, GH-300; 792f888 archive w079; plus the w079 plan, the GH-299/300 link note and the release-gate findings note.
+
+Follow-ups to Claude.ai auto-connect (GH-294): its list settings accept plain values (GH-299), and its users show in the admin list and can be revoked (GH-300). Minor bump: new public `OAuthTokenStore.revoke_user_counts` and a raised `pydantic-settings` floor.
+
 ### Added
 - GH-300: `OAuthTokenStore.revoke_user_counts(user) -> tuple[int, int]` returns the family count and the access token count removed. The internal access token record gains an `issued_at` field.
 - GH-300: admin responses gain `access_only` (identities list) and `access_tokens` (revoke).
