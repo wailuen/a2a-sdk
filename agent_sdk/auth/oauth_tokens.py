@@ -385,7 +385,7 @@ class OAuthTokenStore:
                     live = self._clients_with_live_refresh()
                 if cid in live:
                     continue
-            evictable.append((float(record.get("created_at") or 0.0), cid))
+            evictable.append((_as_time(record.get("created_at")) or 0.0, cid))
         if not evictable:
             # Every registered client is admin-approved or a live
             # user-consented connector — refuse rather than evict one.
@@ -879,14 +879,26 @@ class OAuthTokenStore:
     def list_identities(self) -> list[dict[str, Any]]:
         """Per-user summaries of live refresh families, plus users holding only
         a live in-memory access token (assertion grant, GH-300). Carries no
-        token values and no hashes."""
+        token values and no hashes.
+
+        Stored times are read with ``_as_time`` (GH-302): a row whose own
+        expiry or family cap is unreadable or past is not live and is skipped,
+        and access tokens from a skipped row's family do not turn that user
+        into an access-only row. A row with an unreadable ``created_at`` is
+        still listed and does not set ``earliest_created``."""
         now = _now()
         users: dict[str, dict[str, Any]] = {}
+        skipped_families: set[str] = set()
         for _, record in self._user_records():
             if record.get("rotated"):
                 continue
-            expiry = float(record.get("family_expires_at") or record.get("expires_at") or 0.0)
-            if expiry <= now:
+            raw_cap = record.get("family_expires_at")
+            expiry = _as_time(record.get("expires_at") if raw_cap is None else raw_cap)
+            row_expiry = _as_time(record.get("expires_at"))
+            if expiry is None or expiry <= now or row_expiry is None or row_expiry <= now:
+                family_id = record.get("family_id")
+                if family_id:
+                    skipped_families.add(str(family_id))
                 continue
             user = str(record["user"])
             row = users.setdefault(
@@ -901,14 +913,18 @@ class OAuthTokenStore:
             )
             row["client_ids"].add(str(record.get("client_id") or ""))
             row["families"].add(str(record.get("family_id") or ""))
-            created = float(record.get("created_at") or 0.0)
-            if row["earliest_created"] is None or created < row["earliest_created"]:
+            created = _as_time(record.get("created_at"))
+            if created is not None and (
+                row["earliest_created"] is None or created < row["earliest_created"]
+            ):
                 row["earliest_created"] = created
             row["latest_expiry"] = max(row["latest_expiry"], expiry)
         refresh_users = set(users)
         access_users: dict[str, dict[str, Any]] = {}
         for rec in list(self._access.values()):
             if not rec.user or rec.user in refresh_users or rec.expires_at <= now:
+                continue
+            if rec.family_id and rec.family_id in skipped_families:
                 continue
             arow = access_users.setdefault(
                 rec.user,
@@ -981,15 +997,25 @@ class OAuthTokenStore:
         never log-and-allow). The check is set membership only: either of the
         two audiences is valid on every surface, and no surface is passed in
         on purpose (ADR-003 D2; GH-280 ruling
-        https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065)."""
-        record = self._access.get(_hash(token))
+        https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065).
+
+        A successful check marks the token most recently used, so the cap
+        evicts the least recently used token (GH-303, ruling
+        https://github.com/wailuen/a2a-sdk/issues/303#issuecomment-7370224138).
+        Call on the event-loop thread: the access map is not locked."""
+        token_hash = _hash(token)
+        record = self._access.get(token_hash)
         if record is None:
             return None
         if record.expires_at <= _now():
-            self._access.pop(_hash(token), None)
+            self._access.pop(token_hash, None)
             return None
         if record.audience not in self.accepted_audiences:
             logger.warning("oauth access token rejected: audience outside accepted set")
+            return None
+        try:
+            self._access.move_to_end(token_hash)
+        except KeyError:
             return None
         return Identity(
             kind="oauth",

@@ -631,3 +631,11 @@ Entries ordered by LRN number.
 | LRN-632 | Interim fail-closed state does not close a HUMAN GATE | [LRN-632](LRN-632-interim-state-human-gate.md) |
 | LRN-633 | Metadata advertises a registration path a mode refuses | [LRN-633](LRN-633-advertised-path-refused-mode.md) |
 | LRN-634 | Each GH changelog entry needs its own Files and Added lines | [LRN-634](LRN-634-changelog-per-issue-files-added.md) |
+| LRN-635 | Pre-expired fixture pruned before the branch under test | [LRN-635](LRN-635-prefixture-pruned-before-branch.md) |
+| LRN-636 | Changelog cites bare issue URL, not ruling comment URL | [LRN-636](LRN-636-changelog-ruling-comment-url.md) |
+| LRN-637 | Docs-only Changed bullet still needs bold Migration line | [LRN-637](LRN-637-docs-only-changed-needs-migration.md) |
+| LRN-638 | Migration label written plain, not bold, in Changed bullet | [LRN-638](LRN-638-plain-migration-label-not-bold.md) |
+| LRN-642 | Wire meaning change needs ruling | [LRN-642](LRN-642-wire-meaning-needs-ruling.md) |
+| LRN-643 | Ruling id missing from doc targets | [LRN-643](LRN-643-ruling-id-missing-doc-targets.md) |
+| LRN-644 | Own doc edits missing from Files | [LRN-644](LRN-644-own-doc-edits-files-list.md) |
+| LRN-647 | Reaffirming ruling must be cited in ADR and DESIGN | [LRN-647](LRN-647-ruling-cited-in-adr-design.md) |

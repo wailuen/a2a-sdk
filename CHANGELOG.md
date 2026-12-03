@@ -6,6 +6,13 @@ internals, `contrib/`) may change in minors with notice here.
 
 ## [Unreleased]
 
+### Changed
+- GH-304: `docs/security.md` now says that a token minted for either the issuer origin or `{issuer}/mcp` is accepted on `/mcp` and on the A2A and AG-UI surfaces, why (one sign-in for A2A and MCP on one server), and the trade-off (a token is not bound to one surface). `DESIGN.md` §5.5 and ADR-003 D2 now cite the GH-304 ruling next to the GH-280 one. No code change. **Migration:** none (docs only; token checks are unchanged). Rulings: https://github.com/wailuen/a2a-sdk/issues/304#issuecomment-7370223649, https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065. Files: `docs/security.md`, `DESIGN.md`, `workspace/adr/a003-oauth-idp-sign-in.md`.
+
+### Fixed
+- GH-302: `OAuthTokenStore.list_identities` (and so `GET /admin/api/oauth/identities`) no longer fails when a stored refresh row has a non-numeric time. A row whose own expiry or family cap is unreadable or past is skipped as not live, and live access tokens from that row's family no longer make the user show up as an access-only (assertion-style) row; real assertion users still list as access-only. A row with an unreadable `created_at` is still listed; if none of a user's live rows has a readable `created_at`, that row's `earliest_created` is `null` (`access_only` stays false). The client-registration eviction pass reads a stored client's `created_at` the same way, so one bad client record no longer blocks registration when the table is full. Ruling: https://github.com/wailuen/a2a-sdk/issues/302#issuecomment-7381217594. Files: `agent_sdk/auth/oauth_tokens.py`. Tests: `tests/test_gh302_identities_bad_time.py`.
+- GH-303: `OAuthTokenStore.verify` now moves a token to the most recent end of the access map after a successful check, so the cap evicts the least recently used token and not the oldest minted one. An active assertion-grant user, who has no refresh token to fall back on, is no longer dropped before idle tokens. A failed check (unknown, expired or wrong audience) and revoke never reorder the map. `verify` and the exported `agent_sdk.auth.resolve_identity` docstrings now say the OAuth access map is unlocked and must be used on the event-loop thread (run only `api_keys.verify` in a thread). Ruling: https://github.com/wailuen/a2a-sdk/issues/303#issuecomment-7370224138. Files: `agent_sdk/auth/oauth_tokens.py`, `agent_sdk/auth/middleware.py`, `docs/security.md`, `DESIGN.md`, `workspace/adr/a003-oauth-idp-sign-in.md`. Tests: `tests/test_gh303_access_lru.py`.
+
 ## [0.33.0] — 2026-12-03
 
 Commits since v0.32.0: 86ad84a fix: w079 GitHub issues GH-299, GH-300; 792f888 archive w079; plus the w079 plan, the GH-299/300 link note and the release-gate findings note.

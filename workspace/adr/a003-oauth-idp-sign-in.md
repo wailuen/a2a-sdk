@@ -48,7 +48,7 @@ If both are set, both are required. A missing required claim fails closed with a
 DESIGN.md §5.5 stays: a token minted for the root origin or for `{PUBLIC_URL}/mcp` is accepted
 on every surface (Claude.ai sometimes sends the bare origin as `resource`).
 
-Reaffirmed 2026-11-28, GH-280 (https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065): both resources are interchangeable audiences on `/mcp`, `/v1/*` and `/ag-ui/*`; the per-surface PRM split is for discovery only; the kind-based surface assertion is the privilege boundary.
+Reaffirmed 2026-11-28, GH-280 (https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065), and again 2026-12-03, GH-304 (https://github.com/wailuen/a2a-sdk/issues/304#issuecomment-7370223649): both resources are interchangeable audiences on `/mcp`, `/v1/*` and `/ag-ui/*`; the per-surface PRM split is for discovery only; the kind-based surface assertion is the privilege boundary.
 
 **PLANNER — `AGENT_SDK_OAUTH_IDP_SURFACES` is dropped.** With audiences equivalent, a per-surface
 choice of approval path creates no boundary: a token approved through the admin-key path for one
@@ -335,6 +335,9 @@ in this ADR changes.
   `<iss>#<sub>`. An IdP browser sign-in whose user id starts with `claude:` or contains `#` is refused,
   so the two paths never share a key on the same client.
 - Access token only, no refresh token. Roles and groups are `None`.
+  The per-process access-token map (cap 10,000) evicts the least recently used token: a
+  successful check marks a token as used, so an active assertion-grant user is not dropped
+  before idle tokens (GH-303, ruling https://github.com/wailuen/a2a-sdk/issues/303#issuecomment-7370224138).
 - The Claude client id is pre-registered and shared by every Claude user. With IdP sign-in off,
   `/oauth/authorize` refuses it (`unauthorized_client`), even with an admin key or one-time consent,
   because one shared `(oauth, client_id)` binding would mix users. Its browser flow needs

@@ -146,6 +146,7 @@
 | C-153 | _commit_revived_session (peek-then-commit sealed MCP session revival, extends C-054/C-140, GH-295) | agent_sdk/routes/mcp.py | present |
 | C-154 | host_in_domain_suffix(host, domains, *, allow_apex) (dot-boundary hostname suffix matcher) | agent_sdk/common/http.py | present |
 | C-155 | PlainOrJsonStrList: NoDecode list[str] setting parser (JSON list via C-040 loads_strict, plain value, or comma-separated; trims, drops empties, fixed-text error naming the setting, SI-2; GH-299; CORS_ORIGINS stays JSON-only on purpose) | agent_sdk/config.py | present |
+| C-156 | stored_record_field readers (_as_time / _as_count) (fail-closed readers for persisted refresh-record fields: finite float or None, missing reads as 0.0; every reader of a persisted time field must use them, never float() directly; GH-302; sibling of C-131) | agent_sdk/auth/oauth_tokens.py (_as_time, _as_count) | present |
 
 ## Descriptions
 

@@ -30,6 +30,16 @@ consumes it atomically. There is no open-until-first-key window.
 ## OAuth 2.1 (the `/mcp` AS)
 
 - S256 PKCE only; dynamic client registration (RFC 7591).
+- Token audience (GH-304): a token minted for either the issuer origin or
+  `{issuer}/mcp` is accepted on `/mcp` and on the A2A and AG-UI surfaces; any
+  other audience is a hard 401, never log-and-allow. This is on purpose. One sign-in then serves A2A and MCP on one server, and Claude.ai
+  sometimes sends the bare origin as the `resource`. The trade-off is that a
+  token is not bound to one surface, so this is looser than strict resource
+  binding (RFC 8707). The privilege boundary is the kind of token and the
+  surface check, not the audience. The per-surface discovery documents only
+  guide clients. See ADR a003 D2 (`workspace/adr/a003-oauth-idp-sign-in.md`),
+  the GH-304 ruling https://github.com/wailuen/a2a-sdk/issues/304#issuecomment-7370223649
+  and the GH-280 ruling https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065.
 - Access tokens last `AGENT_SDK_OAUTH_ACCESS_TTL_SECONDS` (GH-283, default 3600,
   range 600-86400), clamped to the time left in the token family. The floor is
   600 because Claude.ai refreshes up to 5 minutes before expiry, so a lifetime
@@ -39,7 +49,11 @@ consumes it atomically. There is no open-until-first-key window.
   longer lifetime lengthens revocation lag: revoking drops access tokens only
   in the current process, so on other workers a revoked user's access token
   stays valid for up to this lifetime. Keep the 3600 default for Claude.ai
-  connectors.
+  connectors. Each process holds at most 10,000 access tokens. A successful
+  check marks a token as most recently used, and at the cap the least recently
+  used token is dropped, so an active assertion-grant user (who has no refresh
+  token to fall back on) is not dropped before idle tokens (GH-303, ruling
+  https://github.com/wailuen/a2a-sdk/issues/303#issuecomment-7370224138).
 - Operator revoke (`DELETE /admin/api/oauth/identities/{user}`, GH-300): the
   list shows assertion-grant users as `access_only: true` (no refresh family).
   The route takes every user key, including `<iss>#<sub>` with `/` and `#`
@@ -97,11 +111,8 @@ consumes it atomically. There is no open-until-first-key window.
     `second_sibling_after_window`, `no_user` (sign-in required but the token has
     no user), `family_expired` (under 1 second of session left; the family is
     ending, so it is revoked rather than given a pair).
-- **Audience**: accepted set is exactly `{PUBLIC_URL origin,
-  PUBLIC_URL/mcp}`; anything else is a hard 401 (documented deviation from
-  strict RFC 8707 single-URI matching — Claude.ai sends the bare origin in
-  some flows). The real privilege boundary is the kind-based surface table
-  above.
+- **Audience**: see the token audience bullet at the top of this section
+  (GH-304).
 
 ### Optional IdP sign-in (Entra ID / OIDC)
 

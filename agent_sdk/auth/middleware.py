@@ -125,8 +125,11 @@ def _bearer_rate_limited(request: Request, runtime: AuthRuntime) -> HTTPExceptio
 def resolve_identity(request: Request) -> Identity | None:
     """Best-effort identity resolution without raising (health/self-check).
 
-    Does blocking credential-store I/O; async callers should run it via
-    ``asyncio.to_thread``."""
+    Does blocking credential-store I/O for API keys, and reads and reorders
+    the unlocked OAuth access map (GH-303). From async code, do not run the
+    whole function in a thread: run ``runtime.api_keys.verify`` via
+    ``asyncio.to_thread`` and ``runtime.oauth.verify`` on the event-loop
+    thread, as the request middleware does."""
     runtime = _runtime(request)
     token = _bearer(request)
     if token is None:
