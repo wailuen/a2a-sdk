@@ -6,6 +6,12 @@ internals, `contrib/`) may change in minors with notice here.
 
 ## [Unreleased]
 
+## [0.33.1] — 2026-12-04
+
+Commits since v0.33.0: 9c6c201 fix: w080 GitHub issues GH-302, GH-303, GH-304 (GH-301 closed as not reachable, ruling https://github.com/wailuen/a2a-sdk/issues/301#issuecomment-7381217021); plus the release-gate findings note.
+
+Follow-ups from the v0.33.0 release gate. Patch bump: no new public API; admin identity list and token-store fixes, and docs.
+
 ### Changed
 - GH-304: `docs/security.md` now says that a token minted for either the issuer origin or `{issuer}/mcp` is accepted on `/mcp` and on the A2A and AG-UI surfaces, why (one sign-in for A2A and MCP on one server), and the trade-off (a token is not bound to one surface). `DESIGN.md` §5.5 and ADR-003 D2 now cite the GH-304 ruling next to the GH-280 one. No code change. **Migration:** none (docs only; token checks are unchanged). Rulings: https://github.com/wailuen/a2a-sdk/issues/304#issuecomment-7370223649, https://github.com/wailuen/a2a-sdk/issues/280#issuecomment-7232996065. Files: `docs/security.md`, `DESIGN.md`, `workspace/adr/a003-oauth-idp-sign-in.md`.
 
