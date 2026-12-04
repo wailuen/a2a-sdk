@@ -346,5 +346,6 @@ in this ADR changes.
   Claude.ai may pick the Claude client id for the browser flow and be refused when IdP sign-in is off.
   Boot logs a warning when `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` is set and `AGENT_SDK_OAUTH_IDP` is not
   `oidc`. Ruling: https://github.com/wailuen/a2a-sdk/issues/294#issuecomment-7313399763.
-- Off unless `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` is set; independent of `AGENT_SDK_OAUTH_IDP`.
+- Off unless `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` is set. It does not need `AGENT_SDK_OAUTH_IDP`, but see GH-305 below for the boot check with IdP sign-in and a required role or group.
 - Limits: the jti store is per process; Entra untested; no express admin setup.
+- GH-305: the assertion grant skips the IdP required role/group check, so boot refuses it together with `AGENT_SDK_OAUTH_IDP=oidc` and a required role or group unless `AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS=true` (ruling https://github.com/wailuen/a2a-sdk/issues/305#issuecomment-7400790920).

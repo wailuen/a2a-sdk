@@ -6,6 +6,21 @@ internals, `contrib/`) may change in minors with notice here.
 
 ## [Unreleased]
 
+### 🔴 Breaking changes
+- GH-305 (new boot failure): `build_app()` now fails boot when `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` is set, `AGENT_SDK_OAUTH_IDP=oidc` and `AGENT_SDK_OAUTH_IDP_REQUIRED_ROLE` or `AGENT_SDK_OAUTH_IDP_REQUIRED_GROUP` is set. The assertion grant does not check the required role or group, so assertion users are not checked against them. An agent that booted on v0.33.1 with that combination now refuses to boot. The error text is fixed and names no setting value. A second new refusal: setting `AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS` without `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` fails boot; no existing configuration is affected because the setting is new. Ruling: https://github.com/wailuen/a2a-sdk/issues/305#issuecomment-7400790920. **Migration:** set `AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS=true`, or remove the required role and group, or turn off the assertion grant. Files: `agent_sdk/config.py`, `agent_sdk/app.py`, `docs/security.md`, `docs/deployment.md`, `DESIGN.md`, `workspace/adr/a003-oauth-idp-sign-in.md`. Tests: `tests/test_gh305_assertion_idp_gate.py`.
+
+### Added
+- GH-305: `AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS` (default false). Python field `oauth_assertion_bypass_idp_required_claims` on `BaseAgentSettings` in `agent_sdk/config.py` (stable tier). When true, boot accepts the assertion grant together with a required role or group and logs one warning that assertion-grant users are admitted without that check. Ruling: https://github.com/wailuen/a2a-sdk/issues/305#issuecomment-7400790920. Files: `agent_sdk/config.py`, `agent_sdk/app.py`. Tests: `tests/test_gh305_assertion_idp_gate.py`.
+
+### Changed
+- GH-305: boot validation of the assertion grant changed; see Breaking changes. Ruling: https://github.com/wailuen/a2a-sdk/issues/305#issuecomment-7400790920. **Migration:** see Breaking changes.
+
+### Fixed
+- GH-305: an operator who relies on the IdP required role or group no longer gets a silently wider audience through the assertion grant. Ruling: https://github.com/wailuen/a2a-sdk/issues/305#issuecomment-7400790920. Files: `agent_sdk/config.py`, `agent_sdk/app.py`, `docs/security.md`, `docs/deployment.md`, `DESIGN.md`, `workspace/adr/a003-oauth-idp-sign-in.md`. Tests: `tests/test_gh305_assertion_idp_gate.py`. The boot failure is listed under Breaking changes.
+
+### Upgrade notes
+- GH-305: an agent with the assertion grant on, IdP sign-in `oidc` and a required role or group now fails boot. See Breaking changes for scope and migration. Ruling: https://github.com/wailuen/a2a-sdk/issues/305#issuecomment-7400790920.
+
 ## [0.33.1] — 2026-12-04
 
 Commits since v0.33.0: 9c6c201 fix: w080 GitHub issues GH-302, GH-303, GH-304 (GH-301 closed as not reachable, ruling https://github.com/wailuen/a2a-sdk/issues/301#issuecomment-7381217021); plus the release-gate findings note.

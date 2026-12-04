@@ -309,6 +309,8 @@ Optional. It lets Claude.ai connect a user without the consent click, through En
 5. In Claude.ai, remove the connector and add it again. Choose "Use Claude's published identity".
 6. Check the connection with a real Claude.ai account before you rely on it.
 
+If you set `AGENT_SDK_OAUTH_IDP_REQUIRED_ROLE` or `AGENT_SDK_OAUTH_IDP_REQUIRED_GROUP` together with `AGENT_SDK_OAUTH_IDP=oidc`, boot fails when the auto-connect settings are on, because assertion users are not checked against them. Set `AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS=true` to accept that (ruling https://github.com/wailuen/a2a-sdk/issues/305#issuecomment-7400790920).
+
 The Entra path is untested. There is no express admin setup.
 
 If Claude.ai uses the browser sign-in instead (the same Claude client id), it works only with `AGENT_SDK_OAUTH_IDP=oidc`. With IdP sign-in off, `/oauth/authorize` refuses that client id, even for an admin.

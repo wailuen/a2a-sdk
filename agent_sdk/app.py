@@ -775,6 +775,11 @@ class Agent:
     def _validate_assertion_settings(self) -> None:
         settings = self.settings
         if not settings.oauth_assertion_issuers:
+            if settings.oauth_assertion_bypass_idp_required_claims:
+                raise ValueError(
+                    "AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS is valid only "
+                    "with AGENT_SDK_OAUTH_ASSERTION_ISSUERS."
+                )
             return
         for issuer in settings.oauth_assertion_issuers:
             parse_idp_issuer(issuer, "AGENT_SDK_OAUTH_ASSERTION_ISSUERS")
@@ -788,6 +793,19 @@ class Agent:
                 "/oauth/authorize refuses the Claude client id (unauthorized_client). "
                 "Claude.ai auto-connect still works; its browser sign-in needs AGENT_SDK_OAUTH_IDP=oidc."
             )
+        bypass_required_claims = settings.oauth_idp == "oidc" and bool(
+            settings.oauth_idp_required_role or settings.oauth_idp_required_group
+        )
+        if bypass_required_claims:
+            if not settings.oauth_assertion_bypass_idp_required_claims:
+                raise ValueError(
+                    "AGENT_SDK_OAUTH_ASSERTION_ISSUERS is set together with "
+                    "AGENT_SDK_OAUTH_IDP_REQUIRED_ROLE or AGENT_SDK_OAUTH_IDP_REQUIRED_GROUP, "
+                    "but assertion users are not checked against the required role or group. "
+                    "Set AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS=true to accept "
+                    "that, remove the required role and group, or unset "
+                    "AGENT_SDK_OAUTH_ASSERTION_ISSUERS."
+                )
         if settings.oauth_assertion_allow_all_email_domains:
             logger.warning(
                 "AGENT_SDK_OAUTH_ASSERTION_ALLOW_ALL_EMAIL_DOMAINS is set: any account "
@@ -806,6 +824,12 @@ class Agent:
             raise ValueError(
                 "AGENT_SDK_OAUTH_ASSERTION_ISSUERS requires PyJWT: install agent-sdk[oauth-assertion]."
             ) from None
+        if bypass_required_claims:
+            # Logged last so a later boot refusal never follows a claim that users are admitted.
+            logger.warning(
+                "AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS is set: assertion-grant "
+                "users are admitted without the required role/group check."
+            )
 
     def _warn_single_replica_required(self) -> None:
         s = self.settings

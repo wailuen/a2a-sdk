@@ -147,6 +147,7 @@
 | C-154 | host_in_domain_suffix(host, domains, *, allow_apex) (dot-boundary hostname suffix matcher) | agent_sdk/common/http.py | present |
 | C-155 | PlainOrJsonStrList: NoDecode list[str] setting parser (JSON list via C-040 loads_strict, plain value, or comma-separated; trims, drops empties, fixed-text error naming the setting, SI-2; GH-299; CORS_ORIGINS stays JSON-only on purpose) | agent_sdk/config.py | present |
 | C-156 | stored_record_field readers (_as_time / _as_count) (fail-closed readers for persisted refresh-record fields: finite float or None, missing reads as 0.0; every reader of a persisted time field must use them, never float() directly; GH-302; sibling of C-131) | agent_sdk/auth/oauth_tokens.py (_as_time, _as_count) | present |
+| C-157 | require_setting_dependency boot check (opt-in flag refused unless its parent feature is on; fixed-text ValueError naming both env vars, SI-2; optional single WARNING when valid; three inline copies today: OAUTH_IDP_DISABLE_API_KEYS and OAUTH_IDP_ALLOW_ALL_ISSUER_USERS need IDP=oidc, OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS needs ASSERTION_ISSUERS; GH-305; w081) | agent_sdk/app.py (beside _validate_idp_settings / _validate_assertion_settings) | planned |
 
 ## Descriptions
 

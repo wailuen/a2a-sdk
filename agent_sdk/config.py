@@ -264,6 +264,15 @@ class BaseAgentSettings(BaseSettings):
     oauth_assertion_allow_all_email_domains: bool = Field(
         default=False, alias="AGENT_SDK_OAUTH_ASSERTION_ALLOW_ALL_EMAIL_DOMAINS"
     )
+    oauth_assertion_bypass_idp_required_claims: bool = Field(
+        default=False,
+        alias="AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS",
+        description=(
+            "Accept that assertion-grant users are not checked against "
+            "AGENT_SDK_OAUTH_IDP_REQUIRED_ROLE / _REQUIRED_GROUP (GH-305). Without it, "
+            "boot refuses that combination. Valid only with AGENT_SDK_OAUTH_ASSERTION_ISSUERS."
+        ),
+    )
     max_turns: int = Field(default=20, alias="AGENT_SDK_MAX_TURNS")
     final_summary: bool = Field(default=True, alias="AGENT_SDK_FINAL_SUMMARY")
     max_output_tokens: int = Field(default=8192, alias="AGENT_SDK_MAX_OUTPUT_TOKENS")
