@@ -4,7 +4,7 @@ All notable changes to `agent-sdk`. SemVer applies to the stable core
 (DESIGN.md §4.0); provisional surfaces (`agent_sdk.testing`, console
 internals, `contrib/`) may change in minors with notice here.
 
-## [Unreleased]
+## [0.34.0] — 2026-12-04
 
 ### 🔴 Breaking changes
 - GH-305 (new boot failure): `build_app()` now fails boot when `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` is set, `AGENT_SDK_OAUTH_IDP=oidc` and `AGENT_SDK_OAUTH_IDP_REQUIRED_ROLE` or `AGENT_SDK_OAUTH_IDP_REQUIRED_GROUP` is set. The assertion grant does not check the required role or group, so assertion users are not checked against them. An agent that booted on v0.33.1 with that combination now refuses to boot. The error text is fixed and names no setting value. A second new refusal: setting `AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS` without `AGENT_SDK_OAUTH_ASSERTION_ISSUERS` fails boot; no existing configuration is affected because the setting is new. Ruling: https://github.com/wailuen/a2a-sdk/issues/305#issuecomment-7400790920. **Migration:** set `AGENT_SDK_OAUTH_ASSERTION_BYPASS_IDP_REQUIRED_CLAIMS=true`, or remove the required role and group, or turn off the assertion grant. Files: `agent_sdk/config.py`, `agent_sdk/app.py`, `docs/security.md`, `docs/deployment.md`, `DESIGN.md`, `workspace/adr/a003-oauth-idp-sign-in.md`. Tests: `tests/test_gh305_assertion_idp_gate.py`.
